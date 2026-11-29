@@ -308,9 +308,23 @@ keep('keep-r11-collation-unicode', 'collation is utf8mb4_unicode_520_ci_COLLATIO
 keep('keep-r11-collation-latin1', 'legacy tables use latin1_swedish_ci_COLLATION still', 'latin1_swedish_ci_COLLATION')
 keep('keep-r11-digest-algo', 'the digest is produced by MessageDigestSHA256Algorithm', 'MessageDigestSHA256Algorithm')
 keep('keep-r11-cipher-suite', 'negotiated CipherSuiteTLS_AES_256_GCM for the tunnel', 'CipherSuiteTLS_AES_256_GCM')
+// 第十四轮：全大写常量的 4 连辅音检查必须按词边界（THRESHOLD 的 THRS）
+keep('keep-r14-threshold', 'the default is DEFAULT_THRESHOLD_RATIO_CONSTANT here', 'DEFAULT_THRESHOLD_RATIO_CONSTANT')
 
 // 与上面对照：同样是「下划线 + 大小写数字」，但段内混排 → 必须脱敏
 push('r11-aws-secret-shape', 'secret key wJalrXUtnFEMI_K7MDENG_bPxRfiCYEXAMPLEKEY', 'wJalrXUtnFEMI_K7MDENG_bPxRfiCYEXAMPLEKEY')
+
+// ─────────────────────────────────────────────────────────────
+// A14. 第十四轮：可读段占多数的凭据名
+//
+// `production_cache_key_<payload>` 的每段前缀都可读，只有载荷段随机。
+// 「每段可读」判据被「多数可读」绕过——形状豁免的第三次复发。
+// 修复靠两件事：`_key` 进词表（此前只有 api_key/access_key/private_key），
+// 以及把候选串自身的分段并入语境文本（否则整串成候选、contextBefore 为空）。
+// ─────────────────────────────────────────────────────────────
+push('r14-cache-key-37', 'production_cache_key_qk9mz2xrpl4wv9nq', null)
+push('r14-cache-key-41', 'production_cache_key_qk9mz2xrpl4wv9nqr7ty', null)
+push('r14-prod-key-36', 'prod_api_key_qk9mz2xrpl4wv9nqr7ty4', null)
 
 // ─────────────────────────────────────────────────────────────
 // A12. 第十二轮审计的穿透形态（判据分支结构，不是新编码）

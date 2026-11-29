@@ -477,7 +477,20 @@ export interface DreamInput {
   /** 被索引语料总字节（Borges 用）。 */
   corpusBytes: number
   /** 可参与建页的多会话事实（topic → 内容）。 */
-  wikiFacts?: { topic: string; invariant: string; target: string; body: string }[]
+  wikiFacts?: {
+    topic: string
+    invariant: string
+    target: string
+    body: string
+    /**
+     * 支撑该页面的 L1 证据锚点（`session#turn`）。
+     *
+     * 审计十四轮 P2：不写锚点 → wiki 页里的 `[REDACTED]` 无法回查原文，
+     * 「L1 里还有原文」这个前提在 wiki 层不成立。buildWiki 会把它写成
+     * HTML 注释（不渲染、零泄露）。
+     */
+    anchors?: string[]
+  }[]
   /** 并行工作者 id（页面锁用）。 */
   workerId?: string
   retainSnapshots?: number
@@ -1097,7 +1110,31 @@ function buildWiki(opts: {
         const file = path.join(wikiDir, sanitizeId(f.topic) + '.md')
         const existing = fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : ''
         // 合并而非覆盖：保留已有正文，追加新事实段落（同段去重）
-        const section = ["## " + sanitizeForPersistence(f.invariant), "", sanitizeForPersistence(f.body.trim()), ""].join(String.fromCharCode(10))
+        //
+        // 审计十四轮 P2（R14-2）：证据锚点必须写进页面。
+        //
+        // L2 笔记保留了 `evidence: ["sess_42#t7"]`，模型可以据此
+        // `history_read {seqRange:[t7,t7]}` 拿回被脱敏的原文。但 wiki 页
+        // 此前只写 invariant + body——**没有锚点**。于是模型在 wiki 里看到
+        // `[REDACTED]` 时无任何线索回到 L1，「L1 里有原文」这个前提
+        // 在 wiki 层不成立，误杀变成永久丢失。
+        //
+        // 用 HTML 注释写锚点：不渲染、零泄露（锚点本身是 session#turn
+        // 标识符，不含内容），但让恢复路径与 L2 对齐。
+        const rawAnchors = (f as unknown as { anchors?: unknown }).anchors
+        const anchors: string[] = Array.isArray(rawAnchors)
+          ? rawAnchors.filter((a): a is string => typeof a === 'string')
+          : []
+        const anchorComment = anchors.length
+          ? `<!-- evidence: ${anchors.join(', ')} -->`
+          : ''
+        const section = [
+          '## ' + sanitizeForPersistence(f.invariant),
+          '',
+          sanitizeForPersistence(f.body.trim()),
+          ...(anchorComment ? ['', anchorComment] : []),
+          '',
+        ].join(String.fromCharCode(10))
         const merged = existing.includes(f.invariant) ? existing : (existing ? existing.trimEnd() + '\n\n' : '') + section
         fs.writeFileSync(file, merged, 'utf8')
         created.push(f.topic)
@@ -2204,11 +2241,14 @@ export function deriveWikiFacts(
   const verifiedIds = new Set(
     verifications.filter((v) => v.to === 'verified').map((v) => v.id),
   )
-  const byTopic = new Map<string, { invariant: string; lines: string[] }>()
+  const byTopic = new Map<string, { invariant: string; lines: string[]; anchors: Set<string> }>()
 
   for (const c of candidates) {
     if (!verifiedIds.has(c.id)) continue
     if (rejectedIds.has(c.id)) continue
+
+    // 该候选引用的 L1 锚点（供 wiki 页回查原文）
+    const anchorsOf = (c.evidence ?? []).filter((e) => /^[A-Za-z0-9_.-]+#t\d+$/.test(String(e)))
 
     // 脱敏后再派生：否则含密钥的候选会让 wiki 永远过不了门禁
     const sanitizedClaim = sanitizeForPersistence(c.claim)
@@ -2220,8 +2260,9 @@ export function deriveWikiFacts(
       if (ref) {
         const file = ref[1]
         const topic = file.split('/').pop()!.replace(/\.[^.]+$/, '')
-        const bucket = byTopic.get(topic) ?? { invariant: `关于 ${topic} 的已验证事实`, lines: [] }
+        const bucket = byTopic.get(topic) ?? { invariant: `关于 ${topic} 的已验证事实`, lines: [], anchors: new Set<string>() }
         if (!bucket.lines.includes(line)) bucket.lines.push(line)
+        for (const a of anchorsOf) bucket.anchors.add(a)
         byTopic.set(topic, bucket)
         continue
       }
@@ -2247,19 +2288,21 @@ export function deriveWikiFacts(
       // topic 必须能当文件名：只允许安全字符，否则跳过（不伪造一个坏页面名）
       if (!rawTopic || !/^[A-Za-z0-9_.-]{1,64}$/.test(rawTopic)) continue
       const topic = rawTopic.replace(/\.[^.]+$/, '') || rawTopic
-      const bucket = byTopic.get(topic) ?? { invariant: `关于 ${topic} 的已验证不变式`, lines: [] }
+      const bucket = byTopic.get(topic) ?? { invariant: `关于 ${topic} 的已验证不变式`, lines: [], anchors: new Set<string>() }
       if (!bucket.lines.includes(line)) bucket.lines.push(line)
+      for (const a of anchorsOf) bucket.anchors.add(a)
       byTopic.set(topic, bucket)
     }
   }
 
-  const out: { topic: string; invariant: string; target: string; body: string }[] = []
+  const out: { topic: string; invariant: string; target: string; body: string; anchors: string[] }[] = []
   for (const [topic, b] of byTopic) {
     out.push({
       topic,
       invariant: b.invariant,
       target: `memory/wiki/${topic}.md`,
       body: b.lines.map((l) => '- ' + l).join(String.fromCharCode(10)),
+      anchors: [...b.anchors].sort(),
     })
   }
   return out

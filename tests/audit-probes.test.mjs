@@ -2937,6 +2937,88 @@ async function probeP18() {
 }
 
 // ══════════════════════════════════════════════════════════════
+// P25：第十四轮审计的回归守卫
+//
+// 三条 P2 里两条值得修。第一条（wiki 锚点）修复了「误杀不可回查」
+// ——比加 trace 便宜、零泄露，且让 wiki 与 L2 的恢复能力对齐。
+// ══════════════════════════════════════════════════════════════
+async function probeP25() {
+  if (!requireMods({ redactMod, dreamerMod }, 'P25', 'round-14 guards')) return
+  const red = (s) => redactMod.redactSecrets(s)
+
+  {
+    const samples = [
+      'production_cache_key_qk9mz2xrpl4wv9nq',
+      'production_cache_key_qk9mz2xrpl4wv9nqr7ty',
+    ]
+    const leaked = samples.filter((t) => red(t) === t)
+    assert('P25.1', 'credential-named values with readable prefix are redacted', () =>
+      leaked.length === 0
+        ? { pass: true, detail: `${samples.length}/${samples.length} redacted` }
+        : { pass: false, detail: `${leaked.length} leaked`, diagnostics: { leaked } },
+    )
+  }
+
+  {
+    const keep = ['DEFAULT_THRESHOLD_RATIO_CONSTANT', 'MAX_ALLOCATION_BUDGET_BYTES', 'DEFAULT_STRATEGY_CONFIG']
+    const killed = keep.filter((t) => red(t) !== t)
+    assert('P25.2', 'uppercase constants with real words survive consonant-cluster check', () =>
+      killed.length === 0
+        ? { pass: true, detail: `${keep.length}/${keep.length} preserved` }
+        : { pass: false, detail: `killed: ${killed.join(',')}` },
+    )
+  }
+
+  {
+    const facts = dreamerMod.deriveWikiFacts(
+      [
+        {
+          id: 'c1',
+          topic: 'billing',
+          claim: 'the billing service must always validate the invoice total',
+          target: 'x',
+          status: 'candidate',
+          evidence: ['sess_42#t7', 'sess_43#t9'],
+        },
+      ],
+      [{ id: 'c1', from: 'candidate', to: 'verified', reason: 'ok' }],
+    )
+    const withAnchors = facts.filter((f) => Array.isArray(f.anchors) && f.anchors.length > 0)
+    assert('P25.3', 'wiki facts carry L1 evidence anchors for recovery', () =>
+      withAnchors.length > 0 && withAnchors[0].anchors.includes('sess_42#t7')
+        ? { pass: true, detail: `anchors=${withAnchors[0].anchors.join(',')}` }
+        : { pass: false, detail: `facts=${JSON.stringify(facts.map((f) => f.anchors))}` },
+    )
+  }
+
+  {
+    const R = freshDir('p25-wiki-anchor')
+    fs.mkdirSync(path.join(R, 'notes'), { recursive: true })
+    fs.mkdirSync(path.join(R, 'wiki'), { recursive: true })
+    const claim = 'the billing service must always validate the invoice total'
+    fs.writeFileSync(
+      path.join(R, 'notes', 'billing.md'),
+      ['---', 'id: billing', 'status: verified', 'evidence: ["sess_42#t7"]', '---', claim, ''].join(NL),
+      'utf8',
+    )
+    await dreamerMod.dream({
+      memoryRoot: R,
+      candidates: [{ id: 'billing', topic: 'billing', status: 'candidate', evidence: ['sess_42#t7'], claim }],
+      evidence: [{ ref: 'sess_42#t7', text: claim }],
+      knownAnchors: new Set(['sess_42#t7']),
+      corpusBytes: 10_000_000,
+    })
+    const wf = path.join(R, 'wiki', 'billing.md')
+    const body = fs.existsSync(wf) ? fs.readFileSync(wf, 'utf8') : ''
+    assert('P25.4', 'wiki file on disk contains an evidence anchor comment', () =>
+      body.includes('<!-- evidence:') && body.includes('sess_42#t7')
+        ? { pass: true, detail: 'anchor comment written to wiki page' }
+        : { pass: false, detail: `wiki body=${body.slice(0, 120)}` },
+    )
+  }
+}
+
+// ══════════════════════════════════════════════════════════════
 // P24：第十三轮审计的回归守卫（24~31 字符 base32）
 //
 // base32 在小样本下的熵受**样本量**限制，不是判据调参能解决的：
@@ -3001,6 +3083,65 @@ async function probeP24() {
       leaked.length === 0
         ? { pass: true, detail: `${samples.length}/${samples.length} redacted` }
         : { pass: false, detail: `${leaked.length} leaked` },
+    )
+  }
+
+  /**
+   * P24.5 —— **边界断言**（审计十四轮的核心建议）。
+   *
+   * 审计员指出：「P24.1–P24.4 都是正向攻击断言（该抹的抹掉了），没有一条
+   * 断言『哪些当前允许漏检』——而这恰恰是三轮里每次都能找到新洞的地方：
+   * 不是守卫太弱，是没把取舍写明并锁住。」
+   *
+   * 这条断言把两个**刻意的**取舍钉进回归：
+   *   ① 24~31 字符的裸串在**无凭据语境**下放行（设计选择：该窄带
+   *      误杀风险高于漏检收益；有凭据词时必然拦截，见 P24.1/P24.2）
+   *   ② 32 字符是硬阶梯分界
+   *
+   * 如果将来有人改动这个分支，这条会失败并指向取舍注释——
+   * 而不是让人误以为它是 bug 而"顺手修掉"，从而引入新的误杀。
+   */
+  {
+    const payload = 'JBSWY3DPEHPK3PXPJBSWY3DP' // 24 字符
+    const neutral24to31 = [
+      payload.slice(0, 24),
+      payload.slice(0, 26) + 'XY',
+      payload.slice(0, 28) + 'WXYZ',
+      payload.slice(0, 31) + 'ABCDEFG',
+    ]
+    const silentlyRedacted = neutral24to31.filter((t) => red(t) !== t)
+    assert(
+      'P24.5',
+      '24-31 bare strings stay allowed in neutral context (documented trade-off)',
+      () =>
+        silentlyRedacted.length === 0
+          ? {
+              pass: true,
+              detail: `boundary held: 24-31 bare strings allowed without credential context (${neutral24to31.length} samples)`,
+            }
+          : {
+              pass: false,
+              detail:
+                `boundary changed: ${silentlyRedacted.length} bare 24-31 strings now redacted — ` +
+                `this is the documented trade-off; if intentional, update redact.ts:653 comment and this assertion`,
+            },
+    )
+  }
+
+  /**
+   * P24.6 —— 同一个载荷，加上凭据语境后**必须**脱敏。
+   *
+   * 与 P24.5 成对：单看「放行」会让人以为整个分支是漏洞，单看「拦截」
+   * 会让人以为没有漏检面。两条一起才完整表达真实的取舍形状。
+   */
+  {
+    const payload = 'JBSWY3DPEHPK3PXPJBSWY3DP'.slice(0, 28)
+    const withContext = [`secret ${payload}`, `token: ${payload}`, `seed ${payload}`]
+    const leaked = withContext.filter((t) => red(t) === t)
+    assert('P24.6', 'same payload IS redacted once credential context is present', () =>
+      leaked.length === 0
+        ? { pass: true, detail: `${withContext.length}/${withContext.length} contexts redacted` }
+        : { pass: false, detail: `${leaked.length} leaked despite context` },
     )
   }
 }
@@ -3591,6 +3732,7 @@ async function main() {
   await probeP22()
   await probeP23()
   await probeP24()
+  await probeP25()
 
   const passed = results.filter((r) => r.status === 'PASS').length
   const failed = results.filter((r) => r.status === 'FAIL').length

@@ -435,7 +435,7 @@ const GIT_SHA_CONTEXT =
  * 而 2FA 种子是最典型的「必须脱下」的凭据——拿到就能生成一次性密码。
  */
 const CREDENTIAL_CONTEXT =
-  /(?:secret|password|passwd|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|bearer|signature|salt|nonce|hmac|cipher[ _-]?key|ciphertext|seed|otp|totp|hotp|mfa|2fa|tfa|recovery[ _-]?code|backup[ _-]?code|provisioning|authenticator|passcode|passcode|pin[ _-]?code)/i
+  /(?:secret|password|passwd|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|(?:^|[\s_-])key(?:$|[\s_-])|auth|bearer|signature|salt|nonce|hmac|cipher[ _-]?key|ciphertext|seed|otp|totp|hotp|mfa|2fa|tfa|recovery[ _-]?code|backup[ _-]?code|provisioning|authenticator|passcode|pin[ _-]?code)/i
 
 /**
  * 摘要标签语境（审计十轮 P0）。
@@ -752,7 +752,16 @@ function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boo
    * 修法与 git-SHA 分支同构：把凭据判定提前成**否决位**，任何豁免都不得
    * 越过它。出现凭据词时一律按密钥处理，不管值长什么样。
    */
-  const credentialNearby = CREDENTIAL_CONTEXT.test(contextBefore + ' ' + contextAfter)
+  /**
+   * 凭据语境：**必须同时检查候选串自身的分段**。
+   *
+   * 审计十四轮 P2：与 R13 第三条根因同理——候选串正则 `[A-Za-z0-9+/=_-]{24,}`
+   * 把整串 `production_cache_key_qk9mz2...` 当成一个候选，`contextBefore`
+   * 为空。于是 `key` 虽然进了词表，在 `contextBefore` 里却永远匹配不到。
+   * 修法：把候选串按 `_`/`-` 切开后的每个标识段也并入语境文本。
+   */
+  const ownSegments = s.split(/[_.-]/).filter(Boolean).join(' ')
+  const credentialNearby = CREDENTIAL_CONTEXT.test(contextBefore + ' ' + contextAfter + ' ' + ownSegments)
 
   /**
    * 下划线分词的「可读词」标识符（审计十一轮引入，十二轮加否决位）。
@@ -765,6 +774,31 @@ function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boo
    * 因此现在要求**每一段**都是可读词或纯数字，不允许出现「随机载荷段」。
    */
   if (!credentialNearby && looksLikeReadableSegmentedIdentifier(s)) return false
+
+  /**
+   * 凭据语境 + 结构异常 → **主动**判脏（审计十四轮 P2）。
+   *
+   * 此前 `credentialNearby` 只用于**否决豁免**，不会主动判定。于是
+   *   `production_cache_key_qk9mz2xrpl4wv9nq`（37 字符）
+   * 因为 classes 只有 2（全小写 + 数字，无大写）落在最后的
+   * `classes>=3` 条件之外 → 放行，并端到端进 live。
+   *
+   * 判据：凭据语境下，只要含 >=4 字符的**无元音段**（随机载荷特征），
+   * 就判定为凭据。真实技术标识符的每段都是可读词（含元音），不会命中。
+   */
+  if (credentialNearby) {
+    const payloadSeg = s
+      .split(/[_.-]/)
+      .filter((x) => x.length >= 4)
+      .some((x) => {
+        const alpha = x.replace(/[^A-Za-z]/g, '')
+        if (alpha.length < 4) return false
+        const vowels = (alpha.match(/[aeiouy]/gi) || []).length
+        // 无元音或元音占比 < 15% → 随机载荷
+        return vowels / alpha.length < 0.15
+      })
+    if (payloadSeg) return true
+  }
 
   // 摘要：只有处于哈希语境**且长度与算法匹配**才放行
   if (HASH_CONTEXT.test(contextBefore) && digestLengthMatches(contextBefore, s)) return false
@@ -884,8 +918,22 @@ function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boo
     const letters = s.replace(/[^A-Z]/g, '')
     if (letters.length >= 4) {
       const vowels = (letters.match(/[AEIOUY]/g) || []).length
-      const readable =
-        vowels / letters.length >= 0.2 && !/[BCDFGHJKLMNPQRSTVWXZ]{4,}/.test(letters)
+      /**
+       * 辅音堆按**下划线分段**判断，不是整串拼接（审计十四轮 P2）。
+       *
+       * 拼掉下划线后 `DEFAULT_THRESHOLD_RATIO_CONSTANT` 会得到
+       * `...THRESHOLDRATIO...`，其中 `THRS` 是 4 连辅音 → 整串被判不可读
+       * → 误杀一个合法常量名（实测 32 字符）。
+       * 而每个真实单词单独看都没问题（`THRESHOLD` 的辅音串最长 3）。
+       *
+       * 分段判断同时保留了 base32 的检出能力：`JBSWY3DPEHPK3PXP...`
+       * 单段内就含 `JBSWY` / `Y3DP` 这类 4 连辅音堆。
+       */
+      const hasConsonantCluster = segs.some((seg) => {
+        const alpha = seg.replace(/[^A-Z]/g, '')
+        return alpha.length >= 4 && /[BCDFGHJKLMNPQRSTVWXZ]{4,}/.test(alpha)
+      })
+      const readable = vowels / letters.length >= 0.2 && !hasConsonantCluster
       if (readable) return shannonEntropy(s) >= 4.2 // 可读但不平凡 → 仍按高熵处理
       return true // 不可读的大写串 = base32/随机凭据
     }
