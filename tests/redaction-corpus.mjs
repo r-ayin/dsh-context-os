@@ -313,6 +313,35 @@ keep('keep-r11-cipher-suite', 'negotiated CipherSuiteTLS_AES_256_GCM for the tun
 push('r11-aws-secret-shape', 'secret key wJalrXUtnFEMI_K7MDENG_bPxRfiCYEXAMPLEKEY', 'wJalrXUtnFEMI_K7MDENG_bPxRfiCYEXAMPLEKEY')
 
 // ─────────────────────────────────────────────────────────────
+// A12. 第十二轮审计的穿透形态（判据分支结构，不是新编码）
+//
+// 三条都来自「新豁免判据」的漏洞，不是随机密钥：
+//   · 可读前缀 + 随机载荷 —— 云厂商凭据的标准命名
+//   · base32 —— TOTP/HOTP 种子，字母表天然全大写
+//   · 分组 hex —— 大写常量豁免误收
+// ─────────────────────────────────────────────────────────────
+for (const prefix of [
+  'prod', 'sess', 'test', 'main', 'user', 'root', 'core', 'cache',
+  'deploy', 'build', 'stage', 'infra', 'token', 'secret', 'auth', 'cred', 'cert', 'hmac',
+]) {
+  push(`r12-prefixed-${prefix}`, `${prefix}_kq8mz2xrpl4wv9nqr7ty4hdsx8kq2mzp3`, null)
+}
+// base32 种子（TOTP 标准写法）
+for (const [label, text] of [
+  ['r12-b32-bare', 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'],
+  ['r12-b32-totp', 'TOTP_JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'],
+  ['r12-b32-secret', 'SECRET_JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'],
+]) {
+  push(label, text, null)
+}
+// 分组 hex（大写常量豁免的误收面）
+push('r12-grouped-hex', 'KEY_9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B', null)
+push('r12-grouped-hex-bare', 'ABCDEF01_23456789_ABCDEF01_23456789', null)
+// 凭据语境 + 32+ 字符（CREDENTIAL_CONTEXT 作用域修复的守卫）
+push('r12-credctx-32', 'the secret is ABCDEF01_23456789_ABCDEF01_23456789', null)
+push('r12-hmac-32', 'hmac key ABCDEF01_23456789_ABCDEF01_23456789', null)
+
+// ─────────────────────────────────────────────────────────────
 // 执行：对每个实现分别跑，并交叉比对输出
 // ─────────────────────────────────────────────────────────────
 const REDACTED = '[REDACTED]'

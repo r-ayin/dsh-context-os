@@ -965,7 +965,22 @@ export async function dream(input: DreamInput): Promise<DreamReport> {
                 }
               }
               if (swap2.ok) {
-                report.error = undefined
+                /**
+                 * 审计十二轮 P1（R12-3）：**不要**无条件清空 report.error。
+                 *
+                 * 本分支上方（隔离重试路径）刚写入了「有文件被隔离，它们
+                 * 不在 live」的披露；这里若直接 `= undefined` 会把它抹掉，
+                 * 于是运维只看到「swap 成功、无异常」，而用户笔记已经
+                 * 静默离开 live。披露代码存在但永远不生效——比不写更糟。
+                 *
+                 * 关键细节（第一版修复踩到的坑）：披露是**拼接到**已有的
+                 * `'gates failed: ...'` 之后，所以 `startsWith('gates failed:')`
+                 * 仍会命中，把整段（含披露）清掉。必须按**完整形态**判断：
+                 * 只有「纯粹的门禁失败、没有任何附加披露」才清除。
+                 */
+                if (report.error && /^gates failed:[^|]*$/.test(report.error)) {
+                  report.error = undefined
+                }
                 if (input.processedHandoffIds?.length) {
                   try {
                     recordDreamedIds(memoryRoot, input.processedHandoffIds)
@@ -1203,6 +1218,20 @@ export function renderReport(report: DreamReport): string {
   lines.push('## Pass 3 · 门禁')
   for (const c of report.gates.checks) {
     lines.push(`- ${c.ok ? '✅' : '❌'} **${c.name}** — ${c.detail}`)
+  }
+  /**
+   * 审计十二轮 P1（R12-3）：隔离必须独立成段。
+   *
+   * 此前隔离只体现在 `report.error` 的一段拼接文本里，而 `dream_report.md`
+   * 是人读的唯一留存件——不写进报告等于「隔离了但没人知道」。
+   */
+  const quarantined = report.quarantinedFiles ?? []
+  if (quarantined.length) {
+    lines.push('')
+    lines.push('## 隔离文件')
+    lines.push('')
+    lines.push('以下文件**未进入 live**（保留在 `.quarantine/` 供人工复核）：')
+    for (const f of quarantined) lines.push(`- ${f}`)
   }
   return lines.join('\n')
 }

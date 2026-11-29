@@ -2937,6 +2937,124 @@ async function probeP18() {
 }
 
 // ══════════════════════════════════════════════════════════════
+// P23：第十二轮审计的回归守卫
+//
+// 这一轮的四条全部来自「新豁免判据的分支结构」而非新密钥形态：
+//   · CREDENTIAL_CONTEXT 的作用域只在 24~31 分支
+//   · base32 的字母表天然全大写（「大小写混排」判据对它失效）
+//   · 两处 report.error 赋值顺序冲突
+//   · tool-call.arguments 是另一个「体积黑洞」
+// ══════════════════════════════════════════════════════════════
+async function probeP23() {
+  if (!requireMods({ redactMod, codexMod, frameMod }, 'P23', 'audit round-12 regressions')) return
+  const red = (s) => redactMod.redactSecrets(s)
+
+  // R12-1：任意「可读前缀 + 随机载荷」必须脱敏
+  {
+    const payload = 'kq8mz2xrpl4wv9nqr7ty4hdsx8kq2mzp3'
+    const prefixes = [
+      'prod', 'sess', 'test', 'main', 'user', 'root', 'core', 'cache',
+      'deploy', 'build', 'stage', 'infra', 'token', 'secret', 'auth', 'cred', 'cert', 'hmac',
+    ]
+    const leaked = prefixes.filter((p) => red(`${p}_${payload}`) === `${p}_${payload}`)
+    assert('P23.1', 'readable prefix + random payload is redacted', () =>
+      leaked.length === 0
+        ? { pass: true, detail: `${prefixes.length}/${prefixes.length} prefix forms redacted` }
+        : { pass: false, detail: `${leaked.length} leaked: ${leaked.join(',')}` },
+    )
+  }
+
+  // R12-1 结构性根因：凭据语境必须否决所有豁免（不只 24~31 分支）
+  {
+    const k = 'ABCDEF01_23456789_ABCDEF01_23456789'
+    const ctxs = [`the secret is ${k}`, `hmac key ${k}`, `credential: ${k}`]
+    const leaked = ctxs.filter((t) => red(t) === t)
+    assert('P23.2', 'credential context vetoes exemptions at every length', () =>
+      leaked.length === 0
+        ? { pass: true, detail: `${ctxs.length}/${ctxs.length} contexts redacted` }
+        : { pass: false, detail: `${leaked.length} leaked`, diagnostics: { leaked } },
+    )
+  }
+
+  // R12-2：base32（TOTP/HOTP 种子标准编码）必须脱敏
+  {
+    const b32 = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP'
+    const forms = [b32, `TOTP_${b32}`, `SECRET_${b32}`]
+    const upperHex = `KEY_9F86D081884C7D659A2FEAA0C55AD015A3BF4F1B`
+    const leaked = [...forms, upperHex].filter((t) => red(t) === t)
+    assert('P23.3', 'base32 seeds and prefixed uppercase hex are redacted', () =>
+      leaked.length === 0
+        ? { pass: true, detail: `${forms.length + 1} uppercase-encoding forms redacted` }
+        : { pass: false, detail: `${leaked.length} leaked`, diagnostics: { leaked } },
+    )
+  }
+
+  // R12-2 反向：全大写**可读**常量仍须保留（豁免不能一刀切删掉）
+  {
+    const keepUpper = ['MAX_ALLOCATION_BUDGET_BYTES', 'DEFAULT_STRATEGY_CONFIG', 'L4_MAX_BYTES']
+    const killed = keepUpper.filter((t) => red(t) !== t)
+    assert('P23.4', 'readable uppercase constants are still preserved', () =>
+      killed.length === 0
+        ? { pass: true, detail: `${keepUpper.length}/${keepUpper.length} preserved` }
+        : { pass: false, detail: `killed: ${killed.join(',')}` },
+    )
+  }
+
+  // R12-3：隔离披露不得被后续赋值覆盖
+  {
+    const R = freshDir('p23-quarantine-disclosure')
+    fs.mkdirSync(path.join(R, 'notes'), { recursive: true })
+    fs.mkdirSync(path.join(R, 'wiki'), { recursive: true })
+    // 一个含真密钥的 legacy 笔记 → 会被隔离 → 重试通过 → 交换成功
+    fs.writeFileSync(
+      path.join(R, 'notes', 'legacy.md'),
+      ['---', 'id: legacy', 'status: candidate', 'evidence: ["s#t1"]', '---', 'password=SuperSecret123', ''].join(NL),
+      'utf8',
+    )
+    const rr = await dreamerMod.dream({
+      memoryRoot: R,
+      candidates: [{ id: 'g', status: 'candidate', evidence: ['s#t1'], claim: 'the deploy pipeline retries three times on failure' }],
+      evidence: [{ ref: 's#t1', text: 'the deploy pipeline retries three times on failure' }],
+      knownAnchors: new Set(['s#t1']),
+      corpusBytes: 10_000_000,
+    })
+    const disclosed =
+      Boolean(rr.error && /quarantin/i.test(rr.error)) ||
+      (rr.quarantinedFiles?.length ?? 0) > 0
+    assert('P23.5', 'quarantine outcome is disclosed in the report, never silently cleared', () =>
+      disclosed
+        ? { pass: true, detail: `swapped=${rr.swapped} quarantined=${JSON.stringify(rr.quarantinedFiles ?? [])} error=${String(rr.error ?? '').slice(0, 70)}` }
+        : { pass: false, detail: `swapped=${rr.swapped} but no disclosure and no quarantine recorded` },
+    )
+  }
+
+  // R12-4：tool-call.arguments 必须计入归档体积（写文件会话的主要体积）
+  {
+    const big = 'x'.repeat(40000)
+    const msgs = [
+      { role: 'assistant', content: [{ type: 'tool-call', name: 'write_file', arguments: { path: 'a.ts', content: big } }] },
+    ]
+    const stats = frameMod.collectArchiveStats(msgs, codexMod.messageText)
+    assert('P23.6', 'tool-call arguments count toward archive stats', () =>
+      stats.totalChars > 40000
+        ? { pass: true, detail: `totalChars=${stats.totalChars}` }
+        : { pass: false, detail: `totalChars=${stats.totalChars} — write_file payload invisible` },
+    )
+  }
+
+  // R12-4 深层嵌套：3 层 tool-result 仍须提取到 text
+  {
+    const deep = { role: 'user', content: [{ type: 'tool-result', content: [{ type: 'tool-result', content: [{ type: 'text', text: 'deep text' }] }] }] }
+    const t = codexMod.messageText(deep)
+    assert('P23.7', 'deeply nested tool-result text is still extracted', () =>
+      t.includes('deep text')
+        ? { pass: true, detail: `len=${t.length}` }
+        : { pass: false, detail: `extracted=${JSON.stringify(t)}` },
+    )
+  }
+}
+
+// ══════════════════════════════════════════════════════════════
 // P22：第十一轮审计的回归守卫
 //
 // 这一组覆盖两个此前**完全没被测到**的面：
@@ -3402,6 +3520,7 @@ async function main() {
   await probeP20()
   await probeP21()
   await probeP22()
+  await probeP23()
 
   const passed = results.filter((r) => r.status === 'PASS').length
   const failed = results.filter((r) => r.status === 'FAIL').length

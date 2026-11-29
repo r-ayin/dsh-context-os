@@ -64,7 +64,14 @@ const safe = (s: string): string => String(s).replace(/[^A-Za-z0-9_.-]/g, '_')
  */
 export function messageText(msg: unknown): string {
   const out: string[] = []
-  const MAX_DEPTH = 4
+  /**
+   * 深度上限（审计十二轮 P2）。
+   *
+   * 旧值 4 对真实嵌套不够：`tool-result → content[] → tool-result →
+   * content[] → text` 在到达 text 前就把额度耗尽（每层 visit 一次、
+   * 数组再消耗一次）。改为 8，仍足以防御病态自引用结构。
+   */
+  const MAX_DEPTH = 8
 
   const visit = (node: unknown, depth: number): void => {
     if (depth > MAX_DEPTH || node === null || node === undefined) return
@@ -72,6 +79,7 @@ export function messageText(msg: unknown): string {
       out.push(node)
       return
     }
+    if (typeof node === 'number' || typeof node === 'boolean') return
     if (Array.isArray(node)) {
       for (const item of node) visit(item, depth + 1)
       return
@@ -83,6 +91,26 @@ export function messageText(msg: unknown): string {
     // 工具结果 / 多段内容 / 思考块：继续下钻
     if (b.content !== undefined) visit(b.content, depth + 1)
     if (typeof b.thinking === 'string') out.push(b.thinking)
+    /**
+     * 工具调用参数（审计十二轮 P2）。
+     *
+     * `write_file` / `edit_file` 这类工具把**整份文件内容**放在
+     * `arguments` 里——实测一个 40KB 的写文件会话，归档体积 40227 字节
+     * 而 totalChars 只有 17（100% 未计数）。它与 R11-3 是完全相同的
+     * 失效模式，只是换了个字段名。
+     */
+    if (b.arguments !== undefined) {
+      if (typeof b.arguments === 'string') {
+        out.push(b.arguments)
+      } else if (b.arguments && typeof b.arguments === 'object') {
+        // 对象形态：把值按字符串计入（键名不计，避免虚增）
+        try {
+          visit(Object.values(b.arguments as Record<string, unknown>), depth + 1)
+        } catch {
+          /* noop */
+        }
+      }
+    }
   }
 
   try {
@@ -90,6 +118,9 @@ export function messageText(msg: unknown): string {
     const c = m && m.content
     if (typeof c === 'string') return c
     visit(c, 0)
+    // 顶层消息也可能直接带 arguments（罕见，但覆盖一下）
+    const top = msg as Record<string, unknown>
+    if (top && top.arguments !== undefined && !out.length) visit(top.arguments, 0)
   } catch {
     /* noop */
   }

@@ -2,7 +2,7 @@
 
 一套 **DeepSeek Harness (dsh)** 的上下文与记忆系统：在线换窗用**三层自适应引擎**（热路径），离线用**四层 Agent 记忆 OS**（冷路径），两者严格时间解耦。
 
-> **142 项自动化审计探针全部通过**（P1–P22 二十二组）。源码约 9900 行 TypeScript，五个包。
+> **149 项自动化审计探针全部通过**（P1–P23 二十三组）。源码约 9900 行 TypeScript，五个包。
 > 这是从实际部署实例抽出的源码快照，**不含**运行期数据、凭据或主机配置。
 
 ## 架构：两条路径，严格解耦
@@ -126,7 +126,7 @@ for p in dsh-compaction-codex dsh-context-budget dsh-context-budget-realm dsh-me
   ( cd "$p" && bash scripts/build.sh )
 done
 
-# 跑审计探针（142 项，含脱敏语料门禁）
+# 跑审计探针（149 项，含脱敏语料门禁）
 node tests/audit-probes.test.mjs              # → tests/probe-report.json
 node tests/audit-probes.test.mjs --allow-skip # 无 dsh 依赖的宿主上只跑纯逻辑探针
 

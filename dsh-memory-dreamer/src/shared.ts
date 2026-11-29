@@ -503,7 +503,17 @@ function looksLikeReadableSegmentedIdentifier(s: string): boolean {
   const segs = s.split('_')
   if (segs.length < 2) return false
 
-  let readableWords = 0
+  /**
+   * 审计十二轮 P0：**每一段**都必须是可读词或纯数字，不能只要求「至少一段」。
+   *
+   * 旧判据 `readableWords >= 1` 让「一个人类可读前缀 + 任意随机载荷」过关：
+   *   prod_kq8mz2xrpl4wv9nqr7ty4hdsx8kq2mzp3   → 放行（prod 是可读词）
+   *   secret_<32 随机>                          → 放行
+   * 而 `prod_` / `secret_` / `token_` 正是 AWS/GCP/Azure 凭据的标准命名。
+   *
+   * 另外 base32（RFC 4648，TOTP/HOTP 种子）**天然全大写无小写**，
+   * 「段内无大小写混排」对它恒成立——必须额外要求可读性。
+   */
   for (const seg of segs) {
     if (!seg) return false
     // 段内大小写混排 → base64 特征，立刻否决
@@ -512,30 +522,44 @@ function looksLikeReadableSegmentedIdentifier(s: string): boolean {
     if (hasUpper && hasLower) return false
     // 段只允许字母数字组合（utf8mb4 = 字母/数字交替，真实命名形态）
     if (!/^[A-Za-z0-9]+$/.test(seg)) return false
-    // 统计可读词：剔除数字后 >=4 字符且元音充分
-    const alphaOnly = seg.replace(/\d+/g, '')
-    if (alphaOnly.length >= 4) {
-      const vowels = (alphaOnly.match(/[aeiouy]/gi) || []).length
-      if (vowels / alphaOnly.length >= 0.2) readableWords++
+    // 纯数字段直接接受（版本号 / 长度）
+    if (/^\d+$/.test(seg)) continue
+
+    /**
+     * 纯 hex 段（`ABCDEF01` / `23456789`）不是「词」。
+     *
+     * 审计十二轮 P0：`ABCDEF01_23456789_ABCDEF01_23456789` 曾被判可读
+     * （ABCDEF 含 A/E 元音，比例够），但它显然是 hex 分组而非命名。
+     * 判据：段只由 hex 字符组成且长度 >= 4 → 不是词。
+     */
+    if (/^[0-9A-Fa-f]{4,}$/.test(seg)) return false
+
+    // 字母段：按**数字边界**切成子段后逐个检查可读性。
+    //
+    // 审计十二轮 P0：旧实现先 `replace(/\d+/g,'')` 再判辅音堆，于是
+    // `utf8mb4` → `utfmb`（tfmb 成 4 连辅音）被误判不可读。
+    // 正确做法是 `utf` / `mb` 各自检查（真实命名里数字就是分隔符）。
+    const alphaRuns = seg.split(/\d+/).filter(Boolean)
+    if (!alphaRuns.length) return false
+    for (const run of alphaRuns) {
+      if (run.length < 2) return false
+      /**
+       * 极短段（<=3 字符）豁免元音要求。
+       *
+       * 真实命名里的缩写天然无元音：`utf8mb4` 的 `mb`（megabyte）、
+       * `id`、`db`、`config` 缩写。要求它们含元音会把
+       * `utf8mb4_unicode_520_ci_COLLATION` 整串误杀。
+       * 安全性由其余段的元音判据保证（base32 的 `JBSW`/`Y3DP` 都是
+       * 4+ 字符且无元音，仍会被拒）。
+       */
+      if (run.length <= 3) continue
+      const vowels = (run.match(/[aeiouy]/gi) || []).length
+      if (vowels / run.length < 0.2) return false
+      // 3 连辅音堆不是自然语言词（base32 常见 JBSW / Y3DP）
+      if (/[bcdfghjklmnpqrstvwxz]{3,}/i.test(run)) return false
     }
   }
-  // 至少一个可读词，避免 `A1_B2_C3` 这类编号被当成命名
-  return readableWords >= 1
-}
-
-/**
- * 是否纯大写常量名（`MAX_ALLOCATION_BUDGET_BYTES`）。
- *
- * 唯一的强信号：**全串只由大写字母、数字、下划线组成**，且至少两段。
- * 真随机凭据几乎不可能满足（base64 必混小写；hex 全 lowercase；
- * AWS secret 混大小写）。
- */
-function looksLikeUpperConstant(s: string): boolean {
-  if (!/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(s)) return false
-  const segs = s.split('_').filter(Boolean)
-  if (segs.length < 2) return false
-  // 至少一个 >=4 字符的纯字母段（不只是 MAX/V2 这种缩写）
-  return segs.some((x) => /^[A-Z]{4,}$/.test(x))
+  return true
 }
 
 /**
@@ -664,24 +688,33 @@ function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boo
    * 刻意**不**接受「带下划线的大小写混排」（`wJalrXUtnFEMI_K7MDENG_…`
    * 就是这种形态，它是真 AWS 密钥）。这一条曾让我放过了 4 个真密钥。
    */
-  if (looksLikeUpperConstant(s)) return false
+  /**
+   * 凭据语境否决位（审计十二轮 P0，结构性修复）。
+   *
+   * 此前 `CREDENTIAL_CONTEXT` **只在 24~31 字符分支里求值**，32+ 主体走的是
+   * 完全独立的判据链——`looksLikeUpperConstant` / `looksLikeReadableSegmented
+   * Identifier` 从不看上下文。实测后果：
+   *   · `the secret is ABCDEF01_23456789_ABCDEF01_23456789`   → 放行
+   *   · `hmac key ABCDEF01_23456789_ABCDEF01_23456789`        → 放行
+   *   · `prod_<32 随机载荷>` / `secret_<32 随机>` … 19/31 前缀形态放行
+   * 而 `prod_` / `secret_` / `token_` 正是云厂商凭据的标准命名。
+   *
+   * 修法与 git-SHA 分支同构：把凭据判定提前成**否决位**，任何豁免都不得
+   * 越过它。出现凭据词时一律按密钥处理，不管值长什么样。
+   */
+  const credentialNearby = CREDENTIAL_CONTEXT.test(contextBefore + ' ' + contextAfter)
 
   /**
-   * 下划线分词的「可读词」标识符（审计十一轮 P0 四轮收敛）。
+   * 下划线分词的「可读词」标识符（审计十一轮引入，十二轮加否决位）。
    *
-   * 唯一剩下的真实误杀是 `utf8mb4_unicode_520_ci_COLLATION`（32 字符、
-   * 三类字符齐全、H=4.44）。它的词元是
-   *   utf8mb4 / unicode / 520 / ci / COLLATION
-   * ——每个都是**单一大写风格**的可读词，没有「大小写随机混排」。
+   * 用于救回 `utf8mb4_unicode_520_ci_COLLATION`（32 字符、三类字符齐全）。
+   * 判据核心：**每段内部无大小写混排**——自然命名满足，base64 必然违反。
    *
-   * 真密钥的反例正好相反：
-   *   wJalrXUtnFEMI / K7MDENG / bPxRfiCYEXAMPLEKEY
-   * 每个词元内部都在大小写之间反复跳变（这是 base64 的数学特征）。
-   *
-   * 判据：含 >=2 个下划线分段，且**每一段都不含大小写混排**
-   * （段内要么全大写、要么全小写，允许尾随数字），且至少一段是可读词。
+   * 审计十二轮 P0 补充：仅靠「至少一段是可读词」会被
+   * 「可读前缀 + 随机载荷」（`prod_kq8mz2xrpl4wv9nqr7ty4hdsx8kq2mzp3`）绕过。
+   * 因此现在要求**每一段**都是可读词或纯数字，不允许出现「随机载荷段」。
    */
-  if (looksLikeReadableSegmentedIdentifier(s)) return false
+  if (!credentialNearby && looksLikeReadableSegmentedIdentifier(s)) return false
 
   // 摘要：只有处于哈希语境**且长度与算法匹配**才放行
   if (HASH_CONTEXT.test(contextBefore) && digestLengthMatches(contextBefore, s)) return false
@@ -773,7 +806,42 @@ function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boo
     if (vowelRatio < 0.15) return true // 辅音堆 = 随机串
     if (shannonEntropy(s) < 4.2) return false
   }
-  if (/^[A-Z_]+$/.test(s) && shannonEntropy(s) < 4.2) return false
+  /**
+   * 全大写常量的平凡形态判定（审计十二轮 P0）。
+   *
+   * base32（RFC 4648，TOTP/HOTP 种子的标准编码）天然只有大写 A-Z 与 2-7，
+   * 字母表里没有任何小写字符，熵常在 3.3~3.9。旧条件
+   * `^[A-Z_]+$ + H<4.2 → 放行` 让它整类漏检（实测 60/60），加 `TOTP_` /
+   * `SECRET_` 前缀后仍一路进 live。
+   *
+   * 现在的判据是**双向**的，不是只「放行」：
+   *   · 可读（元音 >= 20%、无 4 连辅音堆）→ 放行（MAX_ALLOCATION_BUDGET_BYTES）
+   *   · 不可读（base32/随机大写）→ **主动判定为凭据**
+   * 之前只写「放行」分支，不可读时会掉到最后的 `classes>=3` 条件，
+   * 而全大写串 classes 只有 1，于是 return false（不脱敏）——漏检。
+   */
+  if (/^[A-Z0-9_]+$/.test(s)) {
+    /**
+     * hex 分组形态（`ABCDEF01_23456789_...`）不是常量名。
+     *
+     * 审计十二轮 P0：它的字母 `ABCDEF` 恰含 A/E 元音，元音比 33% 达标，
+     * 于是被当可读常量放行——但这是**分组 hex 密钥**的标准写法，
+     * 与 `KEY_<40 位 hex>` 同类。判据：任一分段是纯 hex 且长度 >= 4。
+     */
+    const segs = s.split('_').filter(Boolean)
+    if (segs.length >= 2 && segs.some((x) => /^[0-9A-Fa-f]{4,}$/.test(x))) return true
+
+    const letters = s.replace(/[^A-Z]/g, '')
+    if (letters.length >= 4) {
+      const vowels = (letters.match(/[AEIOUY]/g) || []).length
+      const readable =
+        vowels / letters.length >= 0.2 && !/[BCDFGHJKLMNPQRSTVWXZ]{4,}/.test(letters)
+      if (readable) return shannonEntropy(s) >= 4.2 // 可读但不平凡 → 仍按高熵处理
+      return true // 不可读的大写串 = base32/随机凭据
+    }
+    // 字母太少（如 `A1_B2_C3`）：无信息量，放行
+    return false
+  }
 
   const entropy = shannonEntropy(s)
   const classes = [/[A-Z]/.test(s), /[a-z]/.test(s), /[0-9]/.test(s)].filter(Boolean).length
