@@ -5,6 +5,25 @@
 > **159 项自动化审计探针全部通过**（P1–P25 二十五组）。源码约 9900 行 TypeScript，五个包。
 > 这是从实际部署实例抽出的源码快照，**不含**运行期数据、凭据或主机配置。
 
+## 项目由来：要融合什么，来自哪里
+
+本仓库合并两类东西，**只替换其中一处，其余原样继承**。
+
+**保留（不修改）**：dsh 官方的压缩事务机制——`BasicCompactionEngine` 的 shadow 持久化、replay 定价、工具调用配对平衡、并发锁、阈值触发。官方承诺的唯一子类钩子是 `summarize()`，本仓库只覆写它。
+
+**移植（来自 Codex）**：TokenBudget 式的预算跑道告知、`history_search` 旧窗检索、`notes` 跨压缩检查点笔记、`new_window` 模型主动换窗。这些解决「模型不知道还剩多少预算」「压缩后细节找不回」两类问题。
+
+**替换（本仓库的核心）**：官方那次**无条件、无界、不可熔断**的 LLM 摘要。官方实现在每次压缩时都发一次 LLM 请求，不管上下文里是否已有更好的信息来源。
+
+> 关键洞察：**dsh 的压缩本来就是无损 shadow**。旧事件永久保留在 `session.jsonl.zstd`，摘要只影响模型看到的 surface。所以「归档」不需要插件实现，只需要保证模型知道**怎么把旧内容找回来**。这一条让「用指针模板替代摘要」成为可行选项，而不只是权衡。
+
+v2 的做法不是消灭 LLM 调用，而是**让它更有效**：按「已有信息的质量」分层——有活跃 agent 自己写的暖缓存交接就零调用复用（Tier 1）；确实没有更好来源时才发一次**有界**摘要（Tier 2，token + timeout 双限，外层套确定性壳）；任何异常都熔断到纯模板（Tier 3，保证换窗永不失败）。详见[在线三层路由](#在线三层路由)。
+
+**来源**：以下文章影响了设计，但本实现**刻意与其中「用 LLM 概括历史」的默认建议分道扬镳**——理由是 dsh 的 shadow 机制让无损归档成为可能：
+
+- [Effective context engineering for AI agents](https://www.anthropic.com/engineering/effective-context-engineering-for-ai-agents) — Anthropic, 2025-09-29
+- [The components of agent memory](https://www.anthropic.com/research/components-of-agent-memory) — Anthropic, 2026-11-06（本文明确把 compaction 排除在「记忆」定义之外，本仓库的冷热解耦沿用这一划分）
+
 ## 架构：两条路径，严格解耦
 
 ```

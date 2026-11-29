@@ -1,13 +1,26 @@
 # @dsh-external/dsh-compaction-codex
 
-Codex 式换窗压缩引擎——彻底替换官方 dsh-compaction-basic 的「LLM 摘要式压缩」。
+Codex 式换窗压缩引擎——替换官方 `dsh-compaction-basic` 那次**无条件、无界、不可熔断**的 LLM 摘要，改为**按可用信息量分层的自适应模板**。
+
+## 核心：把 LLM 调用变有效，而不是消灭它
+
+官方实现在每次压缩时都发起一次 LLM 请求，无论上下文里是否已经有一份现成的、由活跃 agent 自己写的高保真交接。v2 的做法是按「已有信息的质量」分层路由：
+
+| Tier | 何时命中 | 摘要来源 | LLM 成本 |
+|---|---|---|---|
+| **1** | 存在未消费的 `fresh-handoff`（活跃 agent 自己写的交接） | 那份交接 + 指针外壳 | **0**（复用 ~100% KV 前缀缓存） |
+| **2** | 无有效交接，且归档区 >= `fallbackMinArchiveChars` | 单次**有界** LLM 摘要（`maxTokens` + `timeoutMs` 双限），外面套确定性壳 | **1 次有界调用** |
+| **3** | Tier 2 失败/超时/限流，或归档过小，或 `mode: strict-zero-llm` | 纯确定性指针模板 | **0**，保证换窗永不失败 |
+
+关键点：Tier 2 的 LLM 调用与官方那次**不同**——它有 token 与时间双重上限、只在「确实没有更好来源」时才发、失败一定熔断到 Tier 3 而不会让换窗失败。所以它是「更有效的 LLM 调用模板」，不是「零 LLM」。
 
 ## 机制
 
 - 继承官方 `BasicCompactionEngine`，只覆写官方承诺的唯一子类钩子 `summarize()`；
-- 摘要改为**纯确定性指针模板（零 LLM 调用）**：归档声明 + 恢复通道指引（history_search / history_read / notes read）+ 最近 model 检查点笔记全文（读 `~/.dsh/context-budget/notes/<sid>.jsonl`，只读）+ 被归档区首尾消息截断锚点；
-- SummaryResult 走官方契约的模板分支（无 `llmStreamCall` 字段，官方注释点名 "template, remote, or other summarizer"），转录中 `compaction/summary` 事件显示 `provider: template, model: codex-rollover`；
-- shadow 事务、replay 定价、工具配对平衡、并发锁、阈值自动触发（0.8×窗口，router-standard 为 0.55）、context-overflow 恢复、/compact（compactNow）全部原样继承。
+- 无论哪层，输出都是**确定性指针帧**：归档声明 + 恢复通道指引（history_search / history_read / notes read）+ 最近 model 检查点笔记（读 `~/.dsh/context-budget/notes/<sid>.jsonl`，只读）+ 被归档区首尾消息截断锚点；Tier 2 只是把认知交接那一段换成 LLM 生成的有界摘要；
+- SummaryResult 走官方契约的模板分支（无 `llmStreamCall` 字段，官方注释点名 "template, remote, or other summarizer"）；Tier 1/3 记 `provider: template-agent-handoff` / `template-fallback`，Tier 2 记 `hybrid-llm-pointer`；
+- shadow 事务、replay 定价、工具配对平衡、并发锁、阈值自动触发（0.8×窗口，router-standard 为 0.55）、context-overflow 恢复、/compact（compactNow）全部原样继承；
+- 帧预算按**真实组装长度**校验（头部与分隔符计入），并二次硬断言输出严格小于被归档内容——满足官方 `summarizeCompaction` 的收缩约束。
 
 ## 装配
 
