@@ -296,6 +296,23 @@ keep('keep-sri-real', 'integrity=sha384-' + pick(HEX, 96), 'sha384-')
 keep('keep-zh-long', '压缩前必须写检查点笔记，换窗后立刻重新加载索引以避免前缀缓存失效', '压缩前必须写检查点笔记')
 
 // ─────────────────────────────────────────────────────────────
+// B9. 第十一轮审计抓到的真实误杀（24~32 字符的技术标识符）
+//
+// 这一组是**当时实际被抹掉**的样本：`sanitizeForPersistence` 把 L2 笔记
+// 与 wiki 里的确切取值永久改成 [REDACTED]，不可逆。它们与真 base64 密钥
+// 在长度/字符类/熵上分布重叠，只能靠「下划线分段内无大小写混排」区分。
+// 任何一条回退都意味着真实技术内容会被静默删除。
+// ─────────────────────────────────────────────────────────────
+keep('keep-r11-collation-general', 'column uses utf8mb4_general_ci_COLLATION for the email index', 'utf8mb4_general_ci_COLLATION')
+keep('keep-r11-collation-unicode', 'collation is utf8mb4_unicode_520_ci_COLLATION here', 'utf8mb4_unicode_520_ci_COLLATION')
+keep('keep-r11-collation-latin1', 'legacy tables use latin1_swedish_ci_COLLATION still', 'latin1_swedish_ci_COLLATION')
+keep('keep-r11-digest-algo', 'the digest is produced by MessageDigestSHA256Algorithm', 'MessageDigestSHA256Algorithm')
+keep('keep-r11-cipher-suite', 'negotiated CipherSuiteTLS_AES_256_GCM for the tunnel', 'CipherSuiteTLS_AES_256_GCM')
+
+// 与上面对照：同样是「下划线 + 大小写数字」，但段内混排 → 必须脱敏
+push('r11-aws-secret-shape', 'secret key wJalrXUtnFEMI_K7MDENG_bPxRfiCYEXAMPLEKEY', 'wJalrXUtnFEMI_K7MDENG_bPxRfiCYEXAMPLEKEY')
+
+// ─────────────────────────────────────────────────────────────
 // 执行：对每个实现分别跑，并交叉比对输出
 // ─────────────────────────────────────────────────────────────
 const REDACTED = '[REDACTED]'

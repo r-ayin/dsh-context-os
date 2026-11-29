@@ -2937,6 +2937,135 @@ async function probeP18() {
 }
 
 // ══════════════════════════════════════════════════════════════
+// P22：第十一轮审计的回归守卫
+//
+// 这一组覆盖两个此前**完全没被测到**的面：
+//   · 引擎从未被真正实例化（R11-4：按 DEPLOY.md 部署必失败）
+//   · tool-result 从未进入 codex 的归档统计（R11-3：预算按 0 计算）
+// ══════════════════════════════════════════════════════════════
+async function probeP22() {
+  const cfgMod = await optionalImport(path.join(ROOT, 'dsh-compaction-codex/lib/config.js'))
+
+  // R11-4：部署配置必须能装配（用真实 cordis Context，不是桩）
+  if (codexMod && cfgMod) {
+    let ContextCtor = null
+    try {
+      ;({ Context: ContextCtor } = await import(
+        pathToUrl(path.join(ROOT, 'dsh-compaction-codex/node_modules/@deepseek-ai/cordis/lib/index.js'))
+      ))
+    } catch {
+      /* 无 cordis 时跳过动态装配断言 */
+    }
+    if (ContextCtor) {
+      const cases = [
+        ['empty', {}],
+        ['strict-zero-llm only', { mode: 'strict-zero-llm' }],
+        [
+          'DEPLOY.md block',
+          { mode: 'strict-zero-llm', maxTemplateChars: 9000, enableWorkspaceSnapshot: true, fallbackMinArchiveChars: 6000 },
+        ],
+        ['mixed with upstream key', { mode: 'adaptive', thresholdRatio: 0.8, maxTokens: 4096 }],
+      ]
+      const failures = []
+      for (const [label, cfg] of cases) {
+        try {
+          const ctx = new ContextCtor()
+          const eng = new codexMod.CodexCompactionEngine(ctx, cfg)
+          if (!eng || typeof eng.strategy?.mode !== 'string') failures.push(`${label}: engine malformed`)
+        } catch (e) {
+          failures.push(`${label}: ${e?.message ?? e}`)
+        }
+      }
+      assert('P22.1', 'engine constructs with DEPLOY.md config (custom keys stripped)', () =>
+        failures.length === 0
+          ? { pass: true, detail: `${cases.length}/${cases.length} configs constructed` }
+          : { pass: false, detail: failures.join(' | ') },
+      )
+    }
+
+    // 剥离函数本身：上游键必须留下，自有键必须移除
+    assert('P22.2', 'stripStrategyKeys removes only this package own keys', () => {
+      const input = { mode: 'adaptive', maxTemplateChars: 100, thresholdRatio: 0.8, maxTokens: 4096 }
+      const out = cfgMod.stripStrategyKeys(input)
+      const dropped = ['mode' in out, 'maxTemplateChars' in out].some(Boolean)
+      const kept = 'thresholdRatio' in out && 'maxTokens' in out
+      return !dropped && kept
+        ? { pass: true, detail: `kept=${Object.keys(out).join(',')}` }
+        : { pass: false, detail: `dropped=${dropped} kept=${kept}` }
+    })
+  }
+
+  // R11-3：tool-result 嵌套文本必须计入归档统计
+  if (codexMod && frameMod) {
+    const big = 'x'.repeat(5000)
+    const msgs = [
+      { role: 'user', content: 'do the thing' },
+      { role: 'assistant', content: [{ type: 'tool-call', name: 'bash', arguments: { cmd: 'ls' } }] },
+      { role: 'user', content: [{ type: 'tool-result', content: [{ type: 'text', text: big }] }] },
+    ]
+    const stats = frameMod.collectArchiveStats(msgs, codexMod.messageText)
+    assert('P22.3', 'collectArchiveStats counts nested tool-result text', () =>
+      stats.totalChars > 5000
+        ? { pass: true, detail: `totalChars=${stats.totalChars} (tool output counted)` }
+        : { pass: false, detail: `totalChars=${stats.totalChars} — tool output invisible` },
+    )
+
+    const shapes = [
+      ['isError tool-result', { role: 'user', content: [{ type: 'tool-result', isError: true, content: [{ type: 'text', text: 'ENOENT' }] }] }],
+      ['text block', { role: 'assistant', content: [{ type: 'text', text: 'hello' }] }],
+      ['plain string', { role: 'user', content: 'hello' }],
+    ]
+    const empty = shapes.filter(([, m]) => !codexMod.messageText(m))
+    assert('P22.4', 'messageText extracts every real dsh content shape', () =>
+      empty.length === 0
+        ? { pass: true, detail: `${shapes.length}/${shapes.length} shapes extracted` }
+        : { pass: false, detail: `empty: ${empty.map(([l]) => l).join(',')}` },
+    )
+  }
+
+  // R11-1/R11-2：真实技术标识符不得被隔离或被抹
+  if (redactMod && dreamerMod) {
+    const idents = [
+      'utf8mb4_general_ci_COLLATION',
+      'utf8mb4_unicode_520_ci_COLLATION',
+      'latin1_swedish_ci_COLLATION',
+      'MessageDigestSHA256Algorithm',
+      'CipherSuiteTLS_AES_256_GCM',
+    ]
+    const killed = idents.filter((t) => redactMod.redactSecrets(t) !== t)
+    assert('P22.5', 'real technical identifiers are never redacted', () =>
+      killed.length === 0
+        ? { pass: true, detail: `${idents.length}/${idents.length} preserved` }
+        : { pass: false, detail: `killed: ${killed.join(',')}` },
+    )
+
+    // 隔离副本必须脱敏（R11-2 的核心安全属性）。
+    //
+    // quarantineStagedFiles **不负责判断文件该不该隔离**——那是调用方的
+    // 归因职责（违规有多类别：锚点/语义/密钥/预算，不能统一用脱敏闭合性
+    // 判定，否则 P16.2 的「错误锚点」场景会被误判为干净而无法隔离）。
+    // 这里只断言安全属性：副本不得含明文密钥。
+    const st = freshDir('p22-quarantine')
+    const notes = path.join(st, 'notes')
+    fs.mkdirSync(notes, { recursive: true })
+    const dirty = path.join(notes, 'dirty.md')
+    fs.writeFileSync(dirty, 'password=SuperSecret123\n')
+    const moved = dreamerMod.quarantineStagedFiles(st, [dirty])
+    const qDir = path.join(notes, '.quarantine')
+    const qFiles = fs.existsSync(qDir) ? fs.readdirSync(qDir) : []
+    const qText = qFiles.map((f) => fs.readFileSync(path.join(qDir, f), 'utf8')).join('\n')
+    assert('P22.6', 'quarantine copies are redacted before being written', () =>
+      moved.length === 1 && qFiles.length === 1 && !qText.includes('SuperSecret123')
+        ? { pass: true, detail: `moved=${moved.join(',')} copy redacted` }
+        : {
+            pass: false,
+            detail: `moved=${moved.length} qFiles=${qFiles.length} copyRedacted=${!qText.includes('SuperSecret123')}`,
+          },
+    )
+  }
+}
+
+// ══════════════════════════════════════════════════════════════
 // P21：第十轮清洁室审计的回归守卫
 //
 // 这一组每一条都对应审计员**亲手复现**过的真实穿透，不是假设。
@@ -3272,6 +3401,7 @@ async function main() {
   await probeP19()
   await probeP20()
   await probeP21()
+  await probeP22()
 
   const passed = results.filter((r) => r.status === 'PASS').length
   const failed = results.filter((r) => r.status === 'FAIL').length

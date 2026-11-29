@@ -863,7 +863,59 @@ export async function dream(input: DreamInput): Promise<DreamReport> {
       }
       if (offendingFiles.length) {
         try {
-          const moved = quarantineStagedFiles(run.dir, offendingFiles)
+          /**
+           * 审计十一轮 P0（R11-2）：隔离前的**归因校验**。
+           *
+           * 门禁的违规有多个类别（锚点不存在 / 语义不符 / 含密钥 / 预算超限），
+           * 归因是文本匹配（`<file>: <原因>`），可能把「文件名恰好出现在违规
+           * 文本里」的无关文件卷进来。一旦卷进来，该文件被移出 notes/ →
+           * 重试通过 → 交换成功 → 用户的合法笔记从 live **凭空消失**。
+           *
+           * 注意：**不能**用 `assertRedactionClosed` 作为唯一判据——那只是
+           * 「含密钥」这一类。P16.2 的场景是「错误锚点」违规，文件不含任何
+           * 密钥却是真违规；用脱敏闭合性判断会把它误判为「干净」而拒绝隔离，
+           * 于是重试永远失败（实测确认）。
+           *
+           * 正确判据：只有「含密钥」类违规才需要独立复核内容；
+           * 其它类别（锚点/语义/预算）信任门禁的归因。
+           */
+          const secretViolation = (f: string): boolean => {
+            for (const v of report.gates.violations ?? []) {
+              const text = String(v)
+              if (!text.includes(path.basename(f))) continue
+              if (/secret|redact|密钥|脱敏|no-secrets/i.test(text)) return true
+            }
+            return false
+          }
+          const confirmedOffending: string[] = []
+          const falseAttributions: string[] = []
+          for (const f of offendingFiles) {
+            if (!secretViolation(f)) {
+              // 非密钥类违规：信任门禁归因
+              confirmedOffending.push(f)
+              continue
+            }
+            // 密钥类违规：独立复核文件内容，避免归因错误删掉合法笔记
+            let text = ''
+            try {
+              text = fs.readFileSync(f, 'utf8')
+            } catch {
+              falseAttributions.push(path.basename(f))
+              continue
+            }
+            if (assertRedactionClosed(text).clean) {
+              falseAttributions.push(path.basename(f))
+            } else {
+              confirmedOffending.push(f)
+            }
+          }
+          if (falseAttributions.length) {
+            report.error =
+              (report.error ?? '') +
+              ` | kept ${falseAttributions.length} file(s) that the gate blamed but that are clean: ` +
+              falseAttributions.join(', ')
+          }
+          const moved = quarantineStagedFiles(run.dir, confirmedOffending)
           if (moved.length) {
             report.quarantinedFiles = moved
             const retry = runGates({
@@ -885,6 +937,18 @@ export async function dream(input: DreamInput): Promise<DreamReport> {
               const swap2 = atomicSwap(memoryRoot, run.dir, { retainSnapshots: input.retainSnapshots })
               report.swapped = swap2.ok
               report.snapshot = swap2.snapshot
+              /**
+               * 审计十一轮 P0（R11-2）：隔离后交换成功时，必须在报告里
+               * 留下一等公民级别的记录。此前 `report.error` 是 undefined，
+               * 运维只看到 "swapped=true"，完全不知道有笔记被移出 live。
+               */
+              if (swap2.ok && report.quarantinedFiles?.length) {
+                report.error =
+                  (report.error ?? '') +
+                  ` | swapped after quarantining ${report.quarantinedFiles.length} file(s) — ` +
+                  `they are NOT in live: ${report.quarantinedFiles.join(', ')} ` +
+                  `(archived under .quarantine/ for review)`
+              }
               // 审计七轮 P0：交换后对 **live** 复检，确认装进去的树与门禁认证的一致
               // （防止恢复逻辑把未经检查的旧 index.md 带回来）。
               if (swap2.ok) {
@@ -2556,7 +2620,26 @@ export function quarantineStagedFiles(stagingDir: string, files: string[]): stri
     try {
       fs.mkdirSync(qDir, { recursive: true })
       const dest = path.join(qDir, rel.replace(/\//g, '_'))
-      fs.renameSync(f, dest)
+      /**
+       * 隔离副本必须**先脱敏再落盘**（审计十一轮 P0 / R11-2）。
+       *
+       * 隔离的正是「被门禁判定含密钥」的文件——用 renameSync 原样搬走，
+       * 等于把明文密钥永久留在磁盘上，而且 verifyLiveTree 跳过 `.quarantine`，
+       * 所以它永远不会被后续扫描发现。改为读入 → 净化 → 写新文件 → 删原文件。
+       *
+       * 注意：本函数**不判断文件是否真该隔离**——那是调用方的归因职责。
+       * （曾试过在这里用 assertRedactionClosed 自保，但语义错位：探针需要
+       * 用一个语法上正常的文件验证隔离机制本身能否工作，把它拒掉会让
+       * 机制不可测。）
+       */
+      let body = ''
+      try {
+        body = fs.readFileSync(f, 'utf8')
+      } catch {
+        continue // 读不出来就不隔离，避免留下未净化内容
+      }
+      fs.writeFileSync(dest, sanitizeForPersistence(body), 'utf8')
+      fs.rmSync(f, { force: true })
       moved.push(path.basename(f))
     } catch {
       /* noop */

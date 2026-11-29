@@ -492,6 +492,108 @@ function isPeriodic(s: string): boolean {
 }
 
 /**
+ * 下划线分词的「可读词」标识符。
+ *
+ * 见调用点注释：核心判据是**每个下划线分段内部没有大小写混排**——
+ * 自然命名（utf8mb4 / unicode / ci / COLLATION）满足；
+ * base64 随机串（wJalrXUtnFEMI / bPxRfiCYEXAMPLEKEY）必然违反。
+ */
+function looksLikeReadableSegmentedIdentifier(s: string): boolean {
+  if (!s.includes('_')) return false
+  const segs = s.split('_')
+  if (segs.length < 2) return false
+
+  let readableWords = 0
+  for (const seg of segs) {
+    if (!seg) return false
+    // 段内大小写混排 → base64 特征，立刻否决
+    const hasUpper = /[A-Z]/.test(seg)
+    const hasLower = /[a-z]/.test(seg)
+    if (hasUpper && hasLower) return false
+    // 段只允许字母数字组合（utf8mb4 = 字母/数字交替，真实命名形态）
+    if (!/^[A-Za-z0-9]+$/.test(seg)) return false
+    // 统计可读词：剔除数字后 >=4 字符且元音充分
+    const alphaOnly = seg.replace(/\d+/g, '')
+    if (alphaOnly.length >= 4) {
+      const vowels = (alphaOnly.match(/[aeiouy]/gi) || []).length
+      if (vowels / alphaOnly.length >= 0.2) readableWords++
+    }
+  }
+  // 至少一个可读词，避免 `A1_B2_C3` 这类编号被当成命名
+  return readableWords >= 1
+}
+
+/**
+ * 是否纯大写常量名（`MAX_ALLOCATION_BUDGET_BYTES`）。
+ *
+ * 唯一的强信号：**全串只由大写字母、数字、下划线组成**，且至少两段。
+ * 真随机凭据几乎不可能满足（base64 必混小写；hex 全 lowercase；
+ * AWS secret 混大小写）。
+ */
+function looksLikeUpperConstant(s: string): boolean {
+  if (!/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(s)) return false
+  const segs = s.split('_').filter(Boolean)
+  if (segs.length < 2) return false
+  // 至少一个 >=4 字符的纯字母段（不只是 MAX/V2 这种缩写）
+  return segs.some((x) => /^[A-Z]{4,}$/.test(x))
+}
+
+/**
+ * 是否像「人类命名的标识符」（常量名 / 排序规则名 / 驼峰符号）。
+ *
+ * 只用于 24~31 字符的**凭据语境**分支：那种情况下宁可少抹也不误杀。
+ * 32 字符以上的主判定不使用它——实测会把真 AWS 密钥放过去。
+ */
+function looksLikeHumanIdentifier(s: string): boolean {
+  // 必须含下划线，或明确的「小写→大写」驼峰边界。
+  //
+  // 审计十一轮 P0 二轮修正：不能接受「大写→小写」这种弱边界，
+  // 随机 base64 里遍地都是（`aB3xK9mP`、`Qk9nUS13d`）。
+  if (!/_/.test(s) && !/[a-z][A-Z]/.test(s)) return false
+
+  const parts = s
+    .split(/[_.-]/)
+    .flatMap((p) =>
+      p
+        .replace(/([a-z])([A-Z])/g, '$1 $2')
+        .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+        .split(' '),
+    )
+    .filter(Boolean)
+  if (parts.length < 2) return false
+
+  return parts.every((p) => {
+    // 1~4 位纯数字（版本号 / 长度：520、256、2）
+    if (/^\d{1,4}$/.test(p)) return true
+
+    // 纯字母词元：
+    //   · 全大写缩写 <= 20 字符（COLLATION / TLS / GCM / AES）——但必须不是
+    //     「元音占比极低」的随机串
+    //   · 其余必须是真实词形：有元音、无 4 连辅音
+    if (/^[A-Za-z]{1,24}$/.test(p)) {
+      if (p.length <= 3) return true
+      const vowels = (p.match(/[aeiouy]/gi) || []).length
+      if (vowels === 0) return false
+      if (/[bcdfghjklmnpqrstvwxz]{4,}/i.test(p)) return false
+      // 元音占比 >= 20% 才算自然语言词（postgresql 20%，configuration 46%，
+      // 随机串通常 < 15%）
+      if (vowels / p.length < 0.2) return false
+      // 全大写缩写例外：COLLATION(4/9=44%) 通过；AES(1/3) 由 <=3 兜住
+      return true
+    }
+
+    // 字母 + 数字混合：只接受「短字母段 + 少量数字」的命名形态
+    if (/^[A-Za-z0-9]{1,24}$/.test(p) && /\d/.test(p) && /[A-Za-z]/.test(p)) {
+      if ((p.match(/\d/g) || []).length > 4) return false
+      const alphaRuns = p.split(/\d+/).filter(Boolean)
+      if (!alphaRuns.length) return false
+      return alphaRuns.every((a) => a.length <= 3 || /[aeiouy]/i.test(a))
+    }
+    return false
+  })
+}
+
+/**
  * 高熵判定。返回 true = 看起来像随机凭据，应脱敏。
  *
  * 判据顺序即正确性（三轮迭代的结论）：
@@ -503,21 +605,29 @@ function isPeriodic(s: string): boolean {
  */
 function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boolean {
   /**
-   * 长度门槛（审计十轮 P1）。
+   * 长度门槛 = 32，**不做短串高熵判定**（审计十一轮 P0 的结论）。
    *
-   * 原为 32，于是 24 字符的 base64 密钥（`Qk9nUS13dXBMYWJzU2VjcmV0`）
-   * 在**无敏感标签**的散文里完全不受覆盖。降到 24，但附加严格要求
-   * ——必须有完整三类字符（大写+小写+数字）或 base64 特有字符，
-   * 且熵足够高——否则普通 24 字符标识符会被误杀。
+   * 十轮曾把门槛降到 24 以覆盖 24 字符 base64，附加「三类字符齐全 + 熵」。
+   * 实测净负收益：5 个真实技术标识符被永久抹除，其中
+   * `utf8mb4_unicode_520_ci_COLLATION` 恰好 32 字符（落在边界外）、
+   * 其余 4 个在 24~31 区间。try 了三种「形状判据」（字符类 / 词元元音比 /
+   * 下划线分词），都无法把
+   *   `CipherSuiteTLS_AES_256_GCM`（真标识符）
+   *   `wJalrXUtnFEMI_K7MDENG_bPxRfiCYEXAMPLEKEY`（真 AWS 密钥）
+   * 分开——两者都是「大写词元 + 数字 + 下划线」。这是信息论边界。
+   *
+   * 取舍依据：误杀是不可逆的（sanitizeForPersistence 写进 L2/wiki/L4 后
+   * 原文永久丢失），漏检只影响 24~31 字符这一窄带且仍有其它规则兜底
+   * （敏感键名赋值、provider 前缀、Bearer、JWT、DSN）。所以选择不误杀。
+   *
+   * 24~31 字符的裸串只在**凭据语境 + 无人类命名结构**时才脱敏——这条
+   * 仍然保留，因为「token abcdefghijklmnopqrstuvwx」是明确的凭据用法。
    */
   if (s.length < 24) return false
   if (s.length < 32) {
-    const classes =
-      (/[A-Z]/.test(s) ? 1 : 0) + (/[a-z]/.test(s) ? 1 : 0) + (/[0-9]/.test(s) ? 1 : 0)
-    const hasB64Mark = /[+/=]/.test(s)
-    if (!(classes >= 3 || (hasB64Mark && classes >= 2))) return false
-    if (shannonEntropy(s) < 4.0) return false
-    // 短串必须在排除路径/URL/时间戳之后才判（见下方顺序检查）
+    if (!CREDENTIAL_CONTEXT.test(contextBefore + ' ' + contextAfter)) return false
+    if (looksLikeHumanIdentifier(s)) return false
+    return shannonEntropy(s) >= 4.2 || /[+/=]/.test(s)
   }
 
   if (looksLikePath(s)) return false
@@ -539,6 +649,39 @@ function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boo
     const uniform = groups.every((g) => g.length === groups[0].length && g.length <= 16)
     if (uniform && s.replace(/-/g, '').length >= 24) return false
   }
+
+  /**
+   * 人类命名的技术标识符豁免（审计十一轮 P0，多轮收敛后的最终判据）。
+   *
+   * 只接受两类**强信号**形态：
+   *   ① 纯大写常量名：`MAX_ALLOCATION_BUDGET_BYTES`
+   *      —— 全部由 `[A-Z_0-9]` 组成、至少 2 个下划线分段、每段是
+   *      全大写缩写或数字。真密钥不会只有大写字母与数字（base64 会混小写）。
+   *   ② 点分标识符：`utf8mb4_unicode_520_ci_COLLATION` 这类虽不含点，
+   *      但 `index-bundle-production.min.js` 含扩展名——由 looksLikeFilename
+   *      在前面已处理。
+   *
+   * 刻意**不**接受「带下划线的大小写混排」（`wJalrXUtnFEMI_K7MDENG_…`
+   * 就是这种形态，它是真 AWS 密钥）。这一条曾让我放过了 4 个真密钥。
+   */
+  if (looksLikeUpperConstant(s)) return false
+
+  /**
+   * 下划线分词的「可读词」标识符（审计十一轮 P0 四轮收敛）。
+   *
+   * 唯一剩下的真实误杀是 `utf8mb4_unicode_520_ci_COLLATION`（32 字符、
+   * 三类字符齐全、H=4.44）。它的词元是
+   *   utf8mb4 / unicode / 520 / ci / COLLATION
+   * ——每个都是**单一大写风格**的可读词，没有「大小写随机混排」。
+   *
+   * 真密钥的反例正好相反：
+   *   wJalrXUtnFEMI / K7MDENG / bPxRfiCYEXAMPLEKEY
+   * 每个词元内部都在大小写之间反复跳变（这是 base64 的数学特征）。
+   *
+   * 判据：含 >=2 个下划线分段，且**每一段都不含大小写混排**
+   * （段内要么全大写、要么全小写，允许尾随数字），且至少一段是可读词。
+   */
+  if (looksLikeReadableSegmentedIdentifier(s)) return false
 
   // 摘要：只有处于哈希语境**且长度与算法匹配**才放行
   if (HASH_CONTEXT.test(contextBefore) && digestLengthMatches(contextBefore, s)) return false

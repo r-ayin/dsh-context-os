@@ -21,7 +21,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { ContentBlock } from '@deepseek-ai/dsh-llm'
 import { createCheckpoint, validateCheckpoint } from './continuity/index.js'
 import type { CheckpointSnapshot } from './continuity/types.js'
-import { DEFAULT_STRATEGY_CONFIG, resolveStrategyConfig, type RolloverStrategyConfig } from './config.js'
+import { DEFAULT_STRATEGY_CONFIG, resolveStrategyConfig, stripStrategyKeys, type RolloverStrategyConfig } from './config.js'
 import {
   allocateSections,
   assembleFrame,
@@ -49,21 +49,51 @@ const NOTES_DIR = path.join(os.homedir(), '.dsh', 'context-budget', 'notes')
 const safe = (s: string): string => String(s).replace(/[^A-Za-z0-9_.-]/g, '_')
 
 /** 从一条消息提取纯文本（content 可能是字符串或 ContentBlock 数组）。 */
+/**
+ * 从一条消息里提取可计费/可渲染的文本。
+ *
+ * 审计十一轮 P1（R11-3）：旧实现只读 `block.text`，而 dsh 的工具结果形状是
+ *   { role:'user', content:[{ type:'tool-result', content:[{ type:'text', text }] }] }
+ * —— 嵌套一层 `content`。于是**工具输出（agent 会话的主要体积）全被计为
+ * 0 字符**，`collectArchiveStats` 得到 totalChars=25 而真实归档有 200KB：
+ *   · 小归档时 `allocateSections` 判 `empty` → summarize 直接抛错，压缩彻底失败
+ *   · 大归档时帧预算按错误的体积分配，Tier1/Tier3 的内容被裁到近乎空
+ *
+ * 现在递归下钻：`text` / `content` / `thinking` 三种字段都收，深度上限 4
+ * （防病态嵌套），结果按出现顺序拼接。
+ */
 export function messageText(msg: unknown): string {
+  const out: string[] = []
+  const MAX_DEPTH = 4
+
+  const visit = (node: unknown, depth: number): void => {
+    if (depth > MAX_DEPTH || node === null || node === undefined) return
+    if (typeof node === 'string') {
+      out.push(node)
+      return
+    }
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, depth + 1)
+      return
+    }
+    if (typeof node !== 'object') return
+    const b = node as Record<string, unknown>
+    // 直接文本字段
+    if (typeof b.text === 'string') out.push(b.text)
+    // 工具结果 / 多段内容 / 思考块：继续下钻
+    if (b.content !== undefined) visit(b.content, depth + 1)
+    if (typeof b.thinking === 'string') out.push(b.thinking)
+  }
+
   try {
-    const m = msg as { role?: string; content?: unknown }
+    const m = msg as { content?: unknown }
     const c = m && m.content
     if (typeof c === 'string') return c
-    if (Array.isArray(c)) {
-      return c
-        .map((b: any) => (b && typeof b === 'object' && typeof b.text === 'string' ? b.text : ''))
-        .filter(Boolean)
-        .join('\n')
-    }
+    visit(c, 0)
   } catch {
     /* noop */
   }
-  return ''
+  return out.filter(Boolean).join('\n')
 }
 
 /** 渲染 CodingHandoffInput 为确定性文本段（字段边界显式，不伪造内容）。 */
@@ -96,7 +126,19 @@ export class CodexCompactionEngine extends BasicCompactionEngine {
   private checkpointDir = NOTES_DIR
 
   constructor(ctx: any, config: CodexCompactionEngineOptions = {}) {
-    super(ctx, config as any)
+    /**
+     * 审计十一轮 P0（R11-4）：必须先把本包自有键剥掉再交给上游。
+     *
+     * 上游 `BasicCompactionEngine` 的 `resolveConfig` 用 `validateKeys`
+     * 白名单校验，遇到未知键直接抛错。而本包的 13 个策略键
+     * （`mode` / `maxTemplateChars` / `enableWorkspaceSnapshot` …）上游
+     * 全不认识——照 DEPLOY.md 配置部署时，构造阶段就会
+     * `throw BasicCompactionConfig: unknown key "mode"`。
+     *
+     * 后果不只是「装不上」：`mode: 'strict-zero-llm'` 是回滚开关，
+     * 它自己在 SWITCH 之前就炸，等于回滚约束完全失效。
+     */
+    super(ctx, stripStrategyKeys(config as Record<string, unknown>) as any)
     this.strategy = resolveStrategyConfig(config)
   }
 

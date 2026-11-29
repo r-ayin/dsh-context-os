@@ -54,6 +54,51 @@ export const DEFAULT_STRATEGY_CONFIG: RolloverStrategyConfig = {
   maxTailChars: 2000,
 }
 
+/**
+ * 本包的**自有**配置键。
+ *
+ * 这些键只属于三层换窗策略，上游 `BasicCompactionEngine` 不认识它们——
+ * 上游 `resolveConfig` 有 `validateKeys` 白名单，遇到未知键直接
+ * `throw new Error('BasicCompactionConfig: unknown key "<key>"')`。
+ *
+ * 审计十一轮 P0（R11-4）：子类曾把整份 config 原样透传给 `super()`，
+ * 于是 DEPLOY.md 给出的配置块**装配必然失败**；而 `mode: 'strict-zero-llm'`
+ * 正是回滚开关，等于「单条 preset 配置变更即可回滚」这条硬约束不成立。
+ * 构造时必须先用这个集合剥离自有键，剩下的才交给上游。
+ */
+export const STRATEGY_ONLY_KEYS = [
+  'mode',
+  'freshHandoffMaxTurns',
+  'freshHandoffMaxChars',
+  'fallbackMinArchiveChars',
+  'fallbackMaxTokens',
+  'fallbackTimeoutMs',
+  'maxTemplateChars',
+  'enableWorkspaceSnapshot',
+  'maxPointerChars',
+  'maxWorkspaceChars',
+  'maxCognitiveChars',
+  'maxUnDreamedChars',
+  'maxTailChars',
+] as const
+
+const STRATEGY_ONLY_SET: ReadonlySet<string> = new Set(STRATEGY_ONLY_KEYS)
+
+/**
+ * 从混合配置里剥掉本包自有键，只留下上游认识的键。
+ *
+ * 用 `Object.entries` 而非「展开后 delete」：后者会连带保留原型链上的
+ * 可枚举属性，而上游 `Object.keys` 只看自有属性——两边语义不一致时易漏。
+ */
+export function stripStrategyKeys(raw: Record<string, unknown> = {}): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(raw)) {
+    if (STRATEGY_ONLY_SET.has(k)) continue
+    out[k] = v
+  }
+  return out
+}
+
 function num(value: unknown, fallback: number, min = 0): number {
   const n = typeof value === 'number' ? value : Number(value)
   if (!Number.isFinite(n) || n < min) return fallback
