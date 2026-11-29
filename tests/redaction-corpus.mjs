@@ -342,6 +342,26 @@ push('r12-credctx-32', 'the secret is ABCDEF01_23456789_ABCDEF01_23456789', null
 push('r12-hmac-32', 'hmac key ABCDEF01_23456789_ABCDEF01_23456789', null)
 
 // ─────────────────────────────────────────────────────────────
+// A13. 第十三轮：24~31 字符的 base32（熵阈值数学不可达）
+//
+// base32 在小样本下去重符号数受样本量限制：29 个样本从 32 符号表抽样，
+// 期望约 15 个 → H 上限 ≈ log2(15) ≈ 3.91。旧阈值 4.2 数学上不可能达到。
+// 三处根因：熵阈值、CREDENTIAL_CONTEXT 缺 TOTP 词、候选串吞掉标签前缀。
+// ─────────────────────────────────────────────────────────────
+for (const [label, text] of [
+  ['r13-totp-29', 'TOTP_JBSWY3DPEHPK3PXPJBSWY3DP'],
+  ['r13-otp-28', 'OTP_MZXW6YTBOI7EU4TFMZXW6YTB'],
+  ['r13-mfa-28', 'MFA_KRSXG5DJNZUW4ZDFOIQHK6TF'],
+  ['r13-seed-29', 'seed JBSWY3DPEHPK3PXPJBSWY3DP'],
+  ['r13-authenticator', 'authenticator KRSXG5DJNZUW4ZDFOIQHK'],
+  ['r13-recovery-code', 'recovery code JBSWY3DPEHPK3PXPJBSWY3DP'],
+  ['r13-provisioning', 'provisioning JBSWY3DPEHPK3PXPJBSWY3'],
+  ['r13-32fa', '2fa JBSWY3DPEHPK3PXPJBSWY3DPEHPK3'],
+]) {
+  push(label, text, null)
+}
+
+// ─────────────────────────────────────────────────────────────
 // 执行：对每个实现分别跑，并交叉比对输出
 // ─────────────────────────────────────────────────────────────
 const REDACTED = '[REDACTED]'

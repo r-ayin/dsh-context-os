@@ -2937,6 +2937,75 @@ async function probeP18() {
 }
 
 // ══════════════════════════════════════════════════════════════
+// P24：第十三轮审计的回归守卫（24~31 字符 base32）
+//
+// base32 在小样本下的熵受**样本量**限制，不是判据调参能解决的：
+// 29 个样本从 32 符号表抽样，期望去重约 15 个 → H 上限 ≈ log2(15) ≈ 3.91，
+// 而旧阈值 4.2 数学上不可达。三处独立根因：
+//   ① 熵阈值按 32+ base64 标定，套到 24~31 base32 不可达
+//   ② CREDENTIAL_CONTEXT 缺 TOTP/HOTP 语境词（seed/otp/totp/mfa/2fa/…）
+//   ③ 候选串正则把 `_` 算进字符类，`TOTP_<payload>` 整串成候选，
+//      contextBefore 为空 → 词表检查永远失败
+// ══════════════════════════════════════════════════════════════
+async function probeP24() {
+  if (!requireMods({ redactMod }, 'P24', 'round-13 base32 guards')) return
+  const red = (s) => redactMod.redactSecrets(s)
+
+  {
+    const samples = [
+      ['TOTP_JBSWY3DPEHPK3PXPJBSWY3DP', 'TOTP_ + payload'],
+      ['OTP_MZXW6YTBOI7EU4TFMZXW6YTB', 'OTP_ + payload'],
+      ['MFA_KRSXG5DJNZUW4ZDFOIQHK6TF', 'MFA_ + payload'],
+      ['seed JBSWY3DPEHPK3PXPJBSWY3DP', 'seed + payload'],
+      ['authenticator KRSXG5DJNZUW4ZDFOIQHK6TF', 'authenticator + payload'],
+      ['recovery code JBSWY3DPEHPK3PXPJBSWY3DP', 'recovery code + payload'],
+    ]
+    const leaked = samples.filter(([t]) => red(t) === t)
+    assert('P24.1', '24-31 char base32 seeds are redacted in credential context', () =>
+      leaked.length === 0
+        ? { pass: true, detail: `${samples.length}/${samples.length} redacted` }
+        : { pass: false, detail: `${leaked.length} leaked`, diagnostics: { leaked: leaked.map(([, l]) => l) } },
+    )
+  }
+
+  {
+    const words = ['seed', 'otp', 'totp', 'hotp', 'mfa', '2fa', 'recovery code', 'backup code', 'authenticator', 'provisioning']
+    const missed = words.filter((w) => red(`${w} JBSWY3DPEHPK3PXPJBSWY3DP`) === `${w} JBSWY3DPEHPK3PXPJBSWY3DP`)
+    assert('P24.2', 'TOTP-family context words all trigger redaction', () =>
+      missed.length === 0
+        ? { pass: true, detail: `${words.length}/${words.length} words covered` }
+        : { pass: false, detail: `missed: ${missed.join(',')}` },
+    )
+  }
+
+  {
+    const keep = [
+      'MAX_ALLOCATION_BUDGET_BYTES',
+      'utf8mb4_unicode_520_ci_COLLATION',
+      'CipherSuiteTLS_AES_256_GCM',
+      'MessageDigestSHA256Algorithm',
+      'latin1_swedish_ci_COLLATION',
+    ]
+    const killed = keep.filter((t) => red(t) !== t)
+    assert('P24.3', 'real technical identifiers survive the tightened criteria', () =>
+      killed.length === 0
+        ? { pass: true, detail: `${keep.length}/${keep.length} preserved` }
+        : { pass: false, detail: `killed: ${killed.join(',')}` },
+    )
+  }
+
+  {
+    const samples = ['JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP', 'TOTP_JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP']
+    const leaked = samples.filter((t) => red(t) === t)
+    assert('P24.4', '32+ char base32 remains redacted (no regression)', () =>
+      leaked.length === 0
+        ? { pass: true, detail: `${samples.length}/${samples.length} redacted` }
+        : { pass: false, detail: `${leaked.length} leaked` },
+    )
+  }
+}
+
+// ══════════════════════════════════════════════════════════════
 // P23：第十二轮审计的回归守卫
 //
 // 这一轮的四条全部来自「新豁免判据的分支结构」而非新密钥形态：
@@ -3521,6 +3590,7 @@ async function main() {
   await probeP21()
   await probeP22()
   await probeP23()
+  await probeP24()
 
   const passed = results.filter((r) => r.status === 'PASS').length
   const failed = results.filter((r) => r.status === 'FAIL').length

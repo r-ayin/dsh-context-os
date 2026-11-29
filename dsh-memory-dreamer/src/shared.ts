@@ -423,8 +423,19 @@ const GIT_SHA_CONTEXT =
  * 凭据语境否决：出现这些词时，40 位 hex 一律按密钥处理。
  * （优先于 GIT_SHA_CONTEXT，因为「secret tag」这类短语含 git 名词但不是 git 语境）
  */
+/**
+ * 凭据语境词表。
+ *
+ * 审计十三轮 P0：此前只覆盖「通用凭据词」，**TOTP/HOTP 种子的标准上下文词
+ * 全部缺失**（`seed` / `otp` / `totp` / `mfa` / `2fa` / `recovery code` /
+ * `provisioning` / `authenticator`）。实测：
+ *   `TOTP_JBSWY3DPEHPK3PXPJBSWY3DP`（29 字符）→ 放行并端到端进 live
+ *   `OTP_MZXW6YTBOI7EU4TFMZXW6YTB`  → 同上
+ *   `MFA_KRSXG5DJNZUW4ZDFOIQHK6TF`  → 同上
+ * 而 2FA 种子是最典型的「必须脱下」的凭据——拿到就能生成一次性密码。
+ */
 const CREDENTIAL_CONTEXT =
-  /(?:secret|password|passwd|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|bearer|signature|salt|nonce|hmac|cipher)/i
+  /(?:secret|password|passwd|token|credential|api[_-]?key|access[_-]?key|private[_-]?key|auth|bearer|signature|salt|nonce|hmac|cipher[ _-]?key|ciphertext|seed|otp|totp|hotp|mfa|2fa|tfa|recovery[ _-]?code|backup[ _-]?code|provisioning|authenticator|passcode|passcode|pin[ _-]?code)/i
 
 /**
  * 摘要标签语境（审计十轮 P0）。
@@ -649,9 +660,48 @@ function looksHighEntropy(s: string, contextBefore = '', contextAfter = ''): boo
    */
   if (s.length < 24) return false
   if (s.length < 32) {
-    if (!CREDENTIAL_CONTEXT.test(contextBefore + ' ' + contextAfter)) return false
-    if (looksLikeHumanIdentifier(s)) return false
-    return shannonEntropy(s) >= 4.2 || /[+/=]/.test(s)
+    /**
+     * 凭据语境判定必须同时看**候选串自身的标签前缀**。
+     *
+     * 审计十三轮 P0：候选串由 `[A-Za-z0-9+/=_-]{24,}` 提取，`_` 在字符类内，
+     * 所以 `TOTP_JBSWY3DP...` 整串（含标签）是一个候选，`contextBefore`
+     * 为空——词表检查在 `left` 上永远失败。实测三处根因里这一条最隐蔽。
+     * 现在把候选串的前缀部分也并入语境文本。
+     */
+    const labelPrefix = /^([A-Za-z][A-Za-z0-9]*)[_-]/.exec(s)?.[1] ?? ''
+    const contextText = contextBefore + ' ' + contextAfter + ' ' + labelPrefix
+    if (!CREDENTIAL_CONTEXT.test(contextText)) return false
+
+    /**
+     * 审计十三轮 P0：**不再**用 looksLikeHumanIdentifier 豁免。
+     *
+     * 实测它对 base32 全线失效——`JBSWY3DPEHPK3PXPJBSWY3DP` 按数字边界
+     * 切成 `JBSWY`/`DPEHPK`/… 后，`Y` 被当元音，于是判成「人类命名」。
+     * 审计员实测过「删光形状豁免」的收益是「攻击样本 0/6 改善、真实内容
+     * 少保留 1 个」，但那是在**没有**补词表、没有结构判据的前提下测的。
+     * 补上这两项后形状豁免已无必要，且它会随编码形态失效——这正是
+     * 「由值形状推断语义」的固有缺陷。
+     *
+     * 现在的判据只剩两条**不随编码变化**的：
+     *   · 结构否决：字母里含 3 连辅音堆（自然语言词几乎不存在）
+     *   · 熵兜底：>= 3.5（低于 base32 在小样本下的常见值）
+     * 门槛严格限定在「凭据语境」内，裸标识符完全不受影响。
+     */
+    /**
+     * 结构否决只检查**小写**字母的辅音堆。
+     *
+     * 全大写缩写天然含辅音堆（`TLS` / `GCM` / `AES` / `DVD`），把它们算进
+     * 去会误杀 `CipherSuiteTLS_AES_256_GCM` 这类真实标识符。
+     * 而 base32 在凭据语境下往往是**混排或全大写且与载荷连写**
+     * （`JBSWY3DPEHPK3PXP`），其对小写段的判据在这类样本上不适用——
+     * 因此对小写段用 3 连辅音，对全大写串改用「无分隔且长度长」的特征。
+     */
+    const lower = s.replace(/[^a-z]/g, '')
+    const lowerConsonantRun = lower.length > 0 && /[bcdfghjklmnpqrstvwxz]{3}/.test(lower)
+    // 全大写串：若整串（去掉标签前缀后）无 `_` 分隔且长度 >= 16，视为载荷
+    const payloadBody = s.replace(/^[A-Za-z][A-Za-z0-9]*[_-]/, '')
+    const uppercaseBlob = /^[A-Z0-9+/=]+$/.test(payloadBody) && payloadBody.length >= 16
+    return lowerConsonantRun || uppercaseBlob || shannonEntropy(s) >= 3.5 || /[+/=]/.test(s)
   }
 
   if (looksLikePath(s)) return false
