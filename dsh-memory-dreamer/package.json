@@ -1,0 +1,24 @@
+{
+  "name": "@dsh-external/dsh-memory-dreamer",
+  "version": "0.1.0",
+  "description": "L3 offline dreaming engine: Mt. Moon ground-truth correction against L1, bidirectional wiki construction with one-writer-per-page locks and Borges 0.8x circuit breaker, copy-on-write staging with deterministic gates and atomic swap",
+  "private": true,
+  "type": "module",
+  "main": "./lib/index.js",
+  "types": "./lib/types/index.d.ts",
+  "files": ["lib"],
+  "license": "BSD-3-Clause",
+  "peerDependencies": {
+    "cordis": ">=4.0.0-rc <5",
+    "schemastery": "^3.18.0",
+    "@deepseek-ai/dsh-tools": "*"
+  },
+  "devDependencies": {
+    "@types/node": "^24.13.3",
+    "typescript": "^5.9.0"
+  },
+  "scripts": {
+    "build": "bash scripts/build.sh",
+    "typecheck": "tsc -p tsconfig.json --noEmit"
+  }
+}

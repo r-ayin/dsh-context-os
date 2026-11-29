@@ -16,7 +16,8 @@ if [ -z "$CHECKOUT" ]; then
   done
 fi
 # 回退：无源码 checkout 时用已安装的 dsh 分发（node_modules 下含全部类型依赖）
-INSTALL="${DSH_INSTALL:-}/usr/local/lib/node_modules/@deepseek-ai/dsh"
+if [ -n "${DSH_INSTALL:-}" ]; then INSTALL="$DSH_INSTALL"
+else INSTALL="/usr/local/lib/node_modules/@deepseek-ai/dsh"; fi
 if [ -z "$CHECKOUT" ] || [ ! -d "$CHECKOUT/packages" ]; then
   # Fallback：无 dsh 源码 checkout（只有 npm 安装目录，既无 packages/ 也无 tsc）时，
   # build.sh / dev_build_plugin 会全部失败。只要依赖链接仍在且能找到 tsc，
@@ -43,9 +44,10 @@ fi
 
 TSC=""
 for cand in "$CHECKOUT/node_modules/.bin/tsc" \
-  "/home/ubuntu/coding/open-design/node_modules/.pnpm/typescript@5.9.3/node_modules/typescript/bin/tsc" \
-  "/home/ubuntu/coding/open-design/node_modules/.pnpm/typescript@6.0.3/node_modules/typescript/bin/tsc" \
-  "$HOME/coding/shizi/node_modules/typescript/bin/tsc"; do
+  "$ROOT/node_modules/.bin/tsc" \
+  "$HOME/tls/node_modules/typescript/bin/tsc" \
+  "/usr/local/lib/node_modules/typescript/bin/tsc" \
+  "$(command -v tsc 2>/dev/null || true)"; do
   if [ -f "$cand" ]; then TSC="$cand"; break; fi
 done
 if [ -z "$TSC" ]; then

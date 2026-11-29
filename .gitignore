@@ -3,3 +3,19 @@ lib/
 dist/
 *.log
 .DS_Store
+tests/.tmp/
+.claude/
+
+# 本地审计轨迹与临时实验，不属于交付物
+.audit/
+__pycache__/
+*.pyc
+# tests/scratch/ 由探针的 ensureLockWorker() 在运行时自举生成，不入库
+tests/scratch/
+
+# 本机专用的 WSL 构建脚本（硬编码 /mnt/c 与 /root/dsh-install 路径）
+buildall.sh
+
+# 探针报告是跑测产物；每次运行会覆盖，不入库
+tests/probe-report.json
+tests/probe-report.linux.json

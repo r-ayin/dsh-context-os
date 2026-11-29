@@ -7,10 +7,11 @@ cd "$ROOT"
 
 NM=""
 for cand in \
-  /home/ubuntu/dsh-install-next-next-next/node_modules \
-  /home/ubuntu/dsh-install-next-next-next-next-next/node_modules \
-  /home/ubuntu/dsh-install-next-next-next/node_modules \
-  "$ROOT/node_modules"; do
+  ${DSH_INSTALL:+"$DSH_INSTALL/node_modules"} \
+  "$ROOT/node_modules" \
+  /usr/local/lib/node_modules/@deepseek-ai/dsh/node_modules \
+  /usr/lib/node_modules/@deepseek-ai/dsh/node_modules \
+  "$HOME/dsh-install/node_modules"; do
   if [ -n "$cand" ] && [ -d "$cand/@deepseek-ai/dsh-compaction-basic" ]; then NM="$cand"; break; fi
 done
 [ -n "$NM" ] || { echo "build: 找不到含 dsh-compaction-basic 的依赖源 NM" >&2; exit 1; }

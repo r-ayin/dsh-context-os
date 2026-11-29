@@ -19,12 +19,14 @@
  * 规范：资源注册全部挂 ctx.effect（热重载/卸载自动清理）。
  * 工具 schema 精简：description 短句，细节放 tool result。
  */
+import fs from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
 import { locateTranscript, loadEvents, searchEvents, formatHit, renderEventRange, summarizeBudget, type TEvent } from './transcript.js'
-import { setNotesDir, appendNote, readNotes, formatNotes } from './notes.js'
+import { setNotesDir, appendNote, readNotes, formatNotes, notesFile, writeHandoff, nextWindowEpoch, type HandoffRecord } from './notes.js'
 import { writeRolloverFlag, readRolloverFlag, deleteRolloverFlag } from './rollover.js'
+import { DEFAULT_RUNWAY, classifyRunway, renderRunwayLine, type BudgetRunwayConfig, type SteeringMode } from './runway.js'
 
 export const name = '@dsh-external/dsh-context-budget'
 // 注意：'compaction' 禁止写入 inject——在未装配压缩引擎的 host 上（compaction-basic
@@ -35,22 +37,32 @@ export const inject = ['tools', 'systemPrompt']
 export interface Config {
   enabled: boolean
   injectBudgetLine: boolean
+  /** 已弃用：保留以兼容旧 preset；两级跑道接管后只作兜底。 */
   reminderRemainingPct: number
   maxSearchHits: number
   notesDir: string
   /** preset realm 模式：只注册换窗标志消费者（引擎仅在 isolate realm 内可解析），不注册工具/provider */
   realmRollover: boolean
+  /** 两级跑道：软提醒阈值（剩余百分比）。 */
+  softReminderPct: number
+  /** 两级跑道：强交接提示阈值（剩余百分比）。 */
+  handoffReminderPct: number
+  /** 引导强度自适应策略。 */
+  steeringMode: SteeringMode
 }
 
 export const Config = z.object({
   enabled: z.boolean().default(true),
   injectBudgetLine: z.boolean().default(true),
-  // DSH 压缩在已用 ≥80%（thresholdRatio 0.8×window）触发；提醒须早于它，
-  // 默认剩余 ≤30%（已用 ≥70%）即预警，给模型留出写 notes 检查点的窗口。
+  // DSH 压缩在已用 ≥80%（thresholdRatio 0.8×window）触发；提醒须早于它。
   reminderRemainingPct: z.number().default(30),
   maxSearchHits: z.number().default(20),
   notesDir: z.string().default(''),
   realmRollover: z.boolean().default(false),
+  // 两级跑道（默认 32/26 → 已用 68%/74%，留出 Tier 1 暖缓存交接窗口）
+  softReminderPct: z.number().default(DEFAULT_RUNWAY.softReminderPct),
+  handoffReminderPct: z.number().default(DEFAULT_RUNWAY.handoffReminderPct),
+  steeringMode: z.union([z.const('auto'), z.const('minimal'), z.const('guided')]).default('auto'),
 })
 
 interface SessionState {
@@ -245,26 +257,35 @@ export function apply(ctx: Context, config: Config): void {
     return b
   }
 
-  // ── ① 预算感知注入：每轮装配同步渲染；低于阈值换成 Codex 式提醒 ──
+  // ── ① 预算感知注入：两级跑道（68% 软提醒 / 74% 强交接 / 80% 被动压缩线）──
+  const runway: BudgetRunwayConfig = {
+    softReminderPct: config.softReminderPct,
+    handoffReminderPct: config.handoffReminderPct,
+    hardCompactionPct: DEFAULT_RUNWAY.hardCompactionPct,
+    steeringMode: config.steeringMode as SteeringMode,
+  }
+
   const budgetLine = (c: any): string => {
     if (!config.injectBudgetLine) return ''
     try {
       const session = c?.agent?.session ?? lastSession
       if (!session) return ''
       const b = getBudget(session, 1500) // provider 走 stale-ok 缓存，限频解压
-      const hint = '全部历史轮次原文均已保留：history_search 检索 / history_read 读原文 / notes 写读检查点。'
-      if (b.used == null || b.contextWindow == null) {
-        return b.used != null || b.compactions > 0
-          ? `[上下文预算] 已用约 ${b.used ?? '?'} tokens${b.contextWindow ? `/${b.contextWindow}` : ''}；压缩 ${b.compactions} 次。${hint}`
-          : ''
-      }
-      const rem = Math.max(0, b.contextWindow - b.used)
-      const pct = Math.round((rem / b.contextWindow) * 100)
-      if (pct <= config.reminderRemainingPct) {
-        return `[上下文预算] ⚠ 剩余约 ${rem} tokens（${pct}%），逼近压缩阈值（压缩后旧轮次移出上下文但不删除，全文可检索）。请先用 notes 写入检查点（任务目标/关键约束/已完成/下一步）；可调 new_window 请求立即换窗（执行结果落 notes），或 handoff 移交全新子会话；压缩后用 history_search 找回旧轮次原文。`
-      }
-      return `[上下文预算] 已用约 ${b.used}/${b.contextWindow} tokens，剩余 ${pct}%；压缩 ${b.compactions} 次。${hint}`
-    } catch { return '' }
+      const remaining = b.used != null && b.contextWindow != null ? Math.max(0, b.contextWindow - b.used) : null
+      const remainingPct =
+        remaining != null && b.contextWindow ? (remaining / b.contextWindow) * 100 : Number.NaN
+      const stage = classifyRunway(remainingPct, runway)
+      return renderRunwayLine({
+        stage,
+        remaining,
+        window: b.contextWindow ?? null,
+        used: b.used ?? null,
+        compactions: b.compactions,
+        config: runway,
+      })
+    } catch {
+      return ''
+    }
   }
   ctx.effect(() => anyCtx.systemPrompt?.context?.({
     name: 'context-budget',
@@ -366,7 +387,16 @@ export function apply(ctx: Context, config: Config): void {
       if (!id) return '无法确定当前会话 id（工具执行环境未挂 agent），请显式传 session_id'
       if (args.action === 'write') {
         if (!args.text || !args.text.trim()) return 'write 需要 text 参数'
-        const file = appendNote(id, { source: 'model', tag: args.tag || 'checkpoint', text: args.text.trim() })
+        // 审计十轮 P0：笔记必须自带**轮次坐标**。dreamer 的 watermark 用
+        // turnSeq（= L1 转录行数）推进，而这里原先只写墙钟 ts，消费端拿
+        // ts 与 turnSeq 比较 → 单位错位，未处理的检查点会被静默当成已做。
+        const turnAtWrite = countTranscriptTurns(id)
+        const file = appendNote(id, {
+          source: 'model',
+          tag: args.tag || 'checkpoint',
+          text: args.text.trim(),
+          ...(turnAtWrite !== null ? { turnSeq: turnAtWrite } : {}),
+        })
         const st = states.get(id)
         return `检查点已写入 ${file}（当前压缩次数 ${st?.compactions ?? 0}）。该笔记独立于上下文压缩，永久保留。`
       }
@@ -377,27 +407,117 @@ export function apply(ctx: Context, config: Config): void {
 
   ctx.effect(() => ctx.tools.register(defineTool({
     name: '_dsh_external_dsh_context_budget_new_window',
-    description: '主动换窗：写入检查点并在下一步开始前强制压缩（旧轮次不删除、仍可检索）。对标 Codex new_context',
+    description:
+      '在上下文重置前，为你的下一个窗口准备一份高保真交接，使换窗后能立刻继续而无需重新探索。' +
+      '只写 git diff、文件读取和 history_search 无法直接看出的东西：已经排除的路径、' +
+      '隐藏的跨文件不变式、哪些结论已验证与哪些仍是假设、以及你确切的下一步原子动作。' +
+      '引用 file:symbol 或 turn_seq 而不是贴代码或堆栈。目标 1200 tokens 以内；' +
+      'harness 会自动附加 git diff 统计、近期命令退出码和无损转录指针。',
     parameters: {
-      checkpoint: { type: 'string', description: '可选：换窗前写入 notes 的任务状态（目标/约束/进度/下一步）' },
+      handoffSummary: {
+        type: 'string',
+        required: true,
+        description: '下一个窗口的工作状态交接（禁止贴代码块或完整日志）',
+      },
+      rejectedApproaches: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '已尝试并证伪的路径，附击穿它的确切约束/报错',
+      },
+      verifiedFindings: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '本窗口已验证的跨文件契约/不变式（引用 file:symbol 或 turn seq）',
+      },
+      openHypotheses: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '未确认的线索/怀疑（严格隔离，下个窗口不得当作事实）',
+      },
+      keyRefs: {
+        type: 'array',
+        items: { type: 'string' },
+        description: '关键指针："path/to/file.ts:symbolName" 或 "turn#42"，不贴原文',
+      },
+      nextAction: {
+        type: 'string',
+        required: true,
+        description: '换窗后立即执行的第一个原子动作 + 验证命令',
+      },
     },
     output: strOutput,
-    async execute(args: { checkpoint?: string }, exec: any) {
+    async execute(
+      args: {
+        handoffSummary: string
+        rejectedApproaches?: string[]
+        verifiedFindings?: string[]
+        openHypotheses?: string[]
+        keyRefs?: string[]
+        nextAction: string
+      },
+      exec: any,
+    ) {
       const session = currentSession(exec)
       const id = sid(session)
       if (!id) return '无法确定当前会话 id，无法换窗'
-      const b = getBudget(session)
-      if (args.checkpoint && args.checkpoint.trim()) {
-        appendNote(id, { source: 'model', tag: 'pre-new-window', text: args.checkpoint.trim() })
+      if (!args.handoffSummary || !args.handoffSummary.trim()) {
+        return 'handoffSummary 必填：请写清下一个窗口需要知道的工作状态'
       }
+      if (!args.nextAction || !args.nextAction.trim()) {
+        return 'nextAction 必填：请写清换窗后立即执行的第一个原子动作'
+      }
+      const b = getBudget(session)
+      const windowEpoch = nextWindowEpoch(id)
+      // 审计四轮 P0：turnSeq 曾是「压缩次数」（首个换窗恒为 0，被下游过滤掉），
+      // 与 L1 的 turn_seq（JSONL 行号）根本不是同一个坐标系。
+      // 这里改为记录**真实事件锚点**：
+      //   evidenceAnchor = "<sessionId>#t<该会话转录的行数>"  →
+      //   与 L1 索引的 turn_seq（行计数器）同源，可被精确解析。
+      // 取不到转录行数时留空，下游会如实报「锚点不可用」而不是伪造一个。
+      const transcriptTurns = countTranscriptTurns(id)
+      const turnSeq = transcriptTurns ?? 0
+
+      const record: HandoffRecord = {
+        id: `ho-${id}-${windowEpoch}-${Date.now()}`,
+        sessionId: id,
+        tag: 'fresh-handoff',
+        category: 'handoff',
+        status: 'candidate',
+        windowEpoch,
+        turnSeq,
+        createdAt: new Date().toISOString(),
+        payload: {
+          // 供下游做梦解析的真实锚点（与 L1 turn_seq 同坐标）
+          evidenceAnchor: transcriptTurns !== null ? `${id}#t${transcriptTurns}` : '',
+          handoffSummary: args.handoffSummary.trim(),
+          rejectedApproaches: args.rejectedApproaches,
+          verifiedFindings: args.verifiedFindings,
+          openHypotheses: args.openHypotheses,
+          keyRefs: args.keyRefs,
+          nextAction: args.nextAction.trim(),
+        },
+      }
+      writeHandoff(record)
+
       appendNote(id, {
-        source: 'auto', tag: 'new-window',
-        text: `模型主动请求换窗（已用 ${b.used ?? '?'}/${b.contextWindow ?? '?'} tokens，压缩 ${b.compactions} 次）。换窗后：notes read 读检查点，history_search 检索换窗前原文。`,
+        source: 'auto',
+        tag: 'new-window',
+        text:
+          `模型主动请求换窗 · epoch ${windowEpoch}（已用 ${b.used ?? '?'}/${b.contextWindow ?? '?'} tokens，压缩 ${b.compactions} 次）。` +
+          '换窗将优先复用此交接（Tier 1 暖缓存路径，零额外 LLM 调用）。',
       })
+
       // 双通道：内存标志（root 可见引擎的 host 兜底）+ 文件标志（preset realm 实例消费；isolate 边界唯一可靠通道）
       rolloverRequests.add(id)
       writeRolloverFlag(id)
-      return `换窗已请求：下一步开始前将尝试强制压缩，执行结果自动落 notes（用 notes {action:'read'} 查看，应为「换窗已执行」或「无可安全压缩的范围」）。若 notes 出现「换窗标志未消费」说明本会话 preset 未挂换窗 realm——改用 handoff 移交子会话。旧轮次原文始终保留，history_search 可检索。`
+
+      return (
+        `换窗已请求（epoch ${windowEpoch}）。交接记录已落盘：${notesFile(id)}。\n` +
+        '换窗将在下一步开始前执行，结果自动落 notes（用 notes {action:"read"} 查看）。\n' +
+        '预期三条路径：① Tier 1 命中你的交接（零额外 LLM 调用）；' +
+        '② 若交接被判过期则走 Tier 2 有界摘要；③ 任何异常熔断到 Tier 3 确定性模板。\n' +
+        '旧轮次原文始终保留，history_search 可检索。'
+      )
     },
   })), 'dsh-context-budget: new_window tool')
 
@@ -414,7 +534,14 @@ export function apply(ctx: Context, config: Config): void {
       const id = sid(session)
       if (!id) return '无法确定当前会话 id，无法移交'
       const text = [args.task.trim(), args.checkpoint?.trim()].filter(Boolean).join('\n')
-      const file = appendNote(id, { source: 'model', tag: 'handoff', text })
+      // 与 notes 工具一致：带上轮次坐标，供 watermark 消费端同坐标系比较。
+      const handoffTurn = countTranscriptTurns(id)
+      const file = appendNote(id, {
+        source: 'model',
+        tag: 'handoff',
+        text,
+        ...(handoffTurn !== null ? { turnSeq: handoffTurn } : {}),
+      })
       const prompt = [
         `你是接替会话 ${id} 的接续会话。任务：${args.task.trim()}`,
         `第一步：调用 _dsh_external_dsh_context_budget_notes {action:'read', session_id:'${id}'} 读取移交检查点。`,
@@ -425,4 +552,52 @@ export function apply(ctx: Context, config: Config): void {
       return `移交检查点已写入 ${file}\n请用以下 prompt 调用 subagent 工具（或交给用户开新会话）：\n---\n${prompt}\n---`
     },
   })), 'dsh-context-budget: handoff tool')
+}
+
+/**
+ * 数一份转录有多少「可索引事件行」。
+ *
+ * 这是 handoff 锚点的唯一合法来源：必须与 L1 索引里的 turn_seq
+ * （JSONL 行计数器）使用同一坐标系，否则锚点解析出来的内容会张冠李戴
+ * （审计四轮实测：`s#t3` 指向了完全无关的轮次）。
+ *
+ * @returns 行数；转录不可读时返回 null（下游据此报「锚点不可用」）
+ */
+export function countTranscriptTurns(sessionId: string): number | null {
+  const file = locateTranscript(sessionId)
+  if (!file) return null
+  try {
+    const text = decompressForCount(file)
+    if (text === null) return null
+    let n = 0
+    for (const line of text.split(String.fromCharCode(10))) {
+      if (line.trim()) n += 1
+    }
+    return n
+  } catch {
+    return null
+  }
+}
+
+/** 计数用的解压（CLI 优先，与 L1 实现保持一致的多帧行为）。 */
+function decompressForCount(file: string): string | null {
+  if (file.endsWith('.zstd')) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-var-requires
+      const { execFileSync } = require('node:child_process') as typeof import('node:child_process')
+      return execFileSync('zstd', ['-dc', file], {
+        maxBuffer: 1 << 30,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      }).toString('utf8')
+    } catch (e: any) {
+      const partial = e?.stdout
+      if (partial && partial.length) return Buffer.isBuffer(partial) ? partial.toString('utf8') : String(partial)
+      return null
+    }
+  }
+  try {
+    return fs.readFileSync(file, 'utf8')
+  } catch {
+    return null
+  }
 }

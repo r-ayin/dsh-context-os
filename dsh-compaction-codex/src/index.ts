@@ -1,42 +1,55 @@
 /**
- * @dsh-external/dsh-compaction-codex — Codex 式换窗压缩引擎（纯确定性，零 LLM 摘要）。
+ * @dsh-external/dsh-compaction-codex — 三层自适应编码换窗引擎。
  *
  * 官方 dsh-compaction-basic 压缩时调用 LLM 生成对话摘要（summarizeWithLlm）。
- * 本包继承 BasicCompactionEngine，只覆写官方承诺的唯一子类钩子 summarize()，
- * 替换为确定性「归档指针」模板：归档声明 + notes 检查点 + 首尾锚点 + 检索指引。
- * shadow 事务、replay 定价、工具配对平衡、并发锁、阈值触发（0.8x窗口）、
- * context-overflow 恢复、/compact（compactNow）全部机制原样继承官方实现。
+ * 本包继承 BasicCompactionEngine，只覆写官方承诺的唯一子类钩子 summarize()。
  *
- * SummaryResult 走官方契约的模板分支（llmStreamCall 缺省，注释点名
- * "template, remote, or other summarizer"）：不调用 ctx.llm、零辅助请求、
- * 不破坏会话前缀缓存。
+ * 三层路由（见 ./tier.ts）：
+ *   Tier 1 暖缓存 Agent 自交接 —— 零额外冷调用（provider: template-agent-handoff）
+ *   Tier 2 受控 LLM 摘要 + 指针壳 —— 单次有界调用（provider: hybrid-llm-pointer）
+ *   Tier 3 纯确定性指针 —— 任何失败/超时/收缩违例的熔断兜底（provider: template-fallback）
  *
- * 装配：替换 preset compaction 组中的 compaction-basic 条目。
- * 约束：官方 summarizeCompaction 要求摘要帧 token 数 < 被 shadow 内容 token 数；
- * 本模板全文上限约 9K 字符（约 2.7K tokens），且尾部保留区预算自适应压缩区
- * 总字符数的 1/4（超预算从最旧消息整条丢弃），对任何规模的压缩区安全。
+ * 不变式（继承官方，本包不触碰）：
+ *   shadow 事务、replay 定价、工具配对平衡、并发锁、阈值触发（0.8×窗口）、
+ *   context-overflow 恢复、/compact（compactNow）、summarizeCompaction 收缩校验。
+ *
+ * SummaryResult 走官方契约的模板分支（llmStreamCall 缺省）：Tier 1/3 零 ctx.llm 调用。
  */
 import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
-import { applyCheckpointEvents, createCheckpoint, validateCheckpoint } from './continuity/index.js'
+import type { SummarizationInput, SummaryResult } from './contract.js'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { ContentBlock } from '@deepseek-ai/dsh-llm'
+import { createCheckpoint, validateCheckpoint } from './continuity/index.js'
+import type { CheckpointSnapshot } from './continuity/types.js'
+import { DEFAULT_STRATEGY_CONFIG, resolveStrategyConfig, type RolloverStrategyConfig } from './config.js'
+import {
+  allocateSections,
+  assembleFrame,
+  buildFallbackSection,
+  buildPointerSection,
+  buildUnDreamedSection,
+  buildWorkspaceSection,
+  collectArchiveStats,
+  type FrameSections,
+} from './frame.js'
+import { markHandoffConsumed, type CodingHandoffInput, type HandoffRecord } from './handoff.js'
+import { resolveTier, summarizeBounded } from './tier.js'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 
+export type { RolloverStrategyConfig } from './config.js'
+export type { CodingHandoffInput, HandoffRecord } from './handoff.js'
+export type { FrameSections, AllocateResult } from './frame.js'
+export { DEFAULT_STRATEGY_CONFIG }
+export { resolveTier, allocateSections, assembleFrame }
+
 const NOTES_DIR = path.join(os.homedir(), '.dsh', 'context-budget', 'notes')
-const MAX_NOTES_CHARS = 4000
-const MAX_ANCHOR_CHARS = 300
-const MAX_NOTE_ENTRIES = 2
-/** 尾部原样保留：最后几条完整对话消息（最新的信息最关键）。 */
-const MAX_TAIL_MESSAGES = 4
-const MAX_TAIL_MESSAGE_CHARS = 1500
-const MAX_TAIL_TOTAL_CHARS = 4000
-/** 尾部预算下限：即使归档区很小也至少保留这么多字符。 */
-const MIN_TAIL_BUDGET_CHARS = 800
 
 const safe = (s: string): string => String(s).replace(/[^A-Za-z0-9_.-]/g, '_')
 
 /** 从一条消息提取纯文本（content 可能是字符串或 ContentBlock 数组）。 */
-function messageText(msg: unknown): string {
+export function messageText(msg: unknown): string {
   try {
     const m = msg as { role?: string; content?: unknown }
     const c = m && m.content
@@ -47,87 +60,45 @@ function messageText(msg: unknown): string {
         .filter(Boolean)
         .join('\n')
     }
-  } catch { /* noop */ }
+  } catch {
+    /* noop */
+  }
   return ''
 }
 
-function truncate(text: string, max: number): string {
-  const t = text.replace(/\s+/g, ' ').trim()
-  return t.length > max ? t.slice(0, max) + '…' : t
-}
-
-/** 原样截断：保留换行与内部格式，超长时截尾并标注。 */
-function truncateVerbatim(text: string, max: number): string {
-  const t = text.trim()
-  return t.length > max ? t.slice(0, max) + '\n…[已截断，全文可用 history_search 找回]' : t
-}
-
-const ROLE_LABELS: Record<string, string> = { user: '用户', assistant: '助手', system: '系统', tool: '工具' }
-
-/**
- * 取归档区最后几条有文本的消息，原样保留（带角色标签）。
- * 预算自适应：不超过归档区总字符数的 1/4，确保摘要帧恒小于被 shadow 内容
- * （官方 summarizeCompaction 的硬约束）；超预算时从最旧的一条开始整条丢弃，
- * 最新的消息永远优先保留。
- */
-function buildTailSection(messages: any[]): string {
-  const tail: { role: string; text: string }[] = []
-  for (let i = messages.length - 1; i >= 0 && tail.length < MAX_TAIL_MESSAGES; i--) {
-    const t = messageText(messages[i])
-    if (t) tail.unshift({ role: String((messages[i] && messages[i].role) || 'unknown'), text: t })
+/** 渲染 CodingHandoffInput 为确定性文本段（字段边界显式，不伪造内容）。 */
+export function renderHandoff(payload: Partial<CodingHandoffInput>): string {
+  const blocks: string[] = []
+  if (payload.handoffSummary) blocks.push('【当前状态】\n' + payload.handoffSummary)
+  if (payload.verifiedFindings?.length) {
+    blocks.push('【已验证结论】\n' + payload.verifiedFindings.map((v) => '- ' + v).join('\n'))
   }
-  if (!tail.length) return ''
-  let totalChars = 0
-  for (const m of messages) totalChars += messageText(m).length
-  let budget = Math.min(MAX_TAIL_TOTAL_CHARS, Math.max(MIN_TAIL_BUDGET_CHARS, Math.floor(totalChars / 4)))
-  const perMessage = Math.max(200, Math.min(MAX_TAIL_MESSAGE_CHARS, Math.floor(budget / tail.length)))
-  let parts = tail.map((m) => {
-    const label = ROLE_LABELS[m.role] || m.role
-    return '[' + label + ']\n' + truncateVerbatim(m.text, perMessage)
-  })
-  let joined = parts.join('\n---\n')
-  while (joined.length > budget && parts.length > 1) {
-    parts.shift()
-    joined = parts.join('\n---\n')
+  if (payload.rejectedApproaches?.length) {
+    blocks.push('【已否决路径（勿重复尝试）】\n' + payload.rejectedApproaches.map((v) => '- ' + v).join('\n'))
   }
-  if (joined.length > budget) joined = joined.slice(-budget)
-  return '—— 归档区最后 ' + parts.length + ' 条消息（原样保留，最新信息最关键）——\n' + joined
+  if (payload.openHypotheses?.length) {
+    blocks.push('【未确认假设（不得当作事实）】\n' + payload.openHypotheses.map((v) => '- ' + v).join('\n'))
+  }
+  if (payload.keyRefs?.length) blocks.push('【关键引用】\n' + payload.keyRefs.map((v) => '- ' + v).join('\n'))
+  if (payload.nextAction) blocks.push('【下一步原子动作】\n' + payload.nextAction)
+  return blocks.join('\n\n')
 }
 
-/** 读取该会话最近的 model 检查点笔记（context-budget 落盘目录，只读）。 */
-function readModelCheckpoints(sessionId: string): string {
-  if (!sessionId) return ''
-  try {
-    const file = path.join(NOTES_DIR, safe(sessionId) + '.jsonl')
-    if (!fs.existsSync(file)) return ''
-    const lines = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)
-    const entries: { ts: number; text: string }[] = []
-    for (const ln of lines) {
-      try {
-        const e = JSON.parse(ln)
-        if (e && e.source === 'model' && typeof e.text === 'string') entries.push({ ts: Number(e.ts) || 0, text: e.text })
-      } catch { /* 容忍坏行 */ }
-    }
-    const latest = entries.slice(-MAX_NOTE_ENTRIES)
-    if (!latest.length) return ''
-    let out = latest
-      .map((e) => {
-        const when = e.ts ? new Date(e.ts).toLocaleString('zh-CN', { hour12: false }) : '时间未知'
-        return '[' + when + ']\n' + e.text
-      })
-      .join('\n---\n')
-    if (out.length > MAX_NOTES_CHARS) out = out.slice(-MAX_NOTES_CHARS)
-    return out
-  } catch { return '' }
+export interface CodexCompactionEngineOptions extends Partial<RolloverStrategyConfig> {
+  /** 官方基础配置原样透传（thresholdRatio 等）。 */
+  [key: string]: unknown
 }
 
 export class CodexCompactionEngine extends BasicCompactionEngine {
-  // —— 换窗续接检查点（PRD 压缩与记忆一体化；默认关闭）——
-  // 开启后每次换窗在 checkpointDir 落一份 continuity 域检查点 JSON（纯任务
-  // 续接状态，不是长期记忆事实）。摘要帧不渲染检查点内容：renderCheckpoint
-  // 仅在调用方显式提供授权上下文时才由恢复工具使用，本引擎绝不伪造授权。
+  /** 已解析的换窗策略配置。 */
+  readonly strategy: RolloverStrategyConfig
   private checkpointEnabled = false
   private checkpointDir = NOTES_DIR
+
+  constructor(ctx: any, config: CodexCompactionEngineOptions = {}) {
+    super(ctx, config as any)
+    this.strategy = resolveStrategyConfig(config)
+  }
 
   /** 显式启用/定位续接检查点落盘（默认关闭；生产接线由 preset 决定）。 */
   setCheckpointOptions(options: { enabled?: boolean; dir?: string } = {}): this {
@@ -136,76 +107,226 @@ export class CodexCompactionEngine extends BasicCompactionEngine {
     return this
   }
 
-  private persistCheckpoint(sessionId: string, archivedCount: number): void {
-    const file = path.join(this.checkpointDir, 'checkpoint-' + safe(sessionId) + '.json')
-    let base: any = null
-    try {
-      const loaded = JSON.parse(fs.readFileSync(file, 'utf8'))
-      if (validateCheckpoint(loaded).ok) base = loaded
-    } catch { base = null }
-    const snapshot = base || createCheckpoint({ taskId: sessionId, sessionId })
-    const windowId = 'window-' + (snapshot.revision + 1)
-    const next = applyCheckpointEvents(snapshot, [{
-      id: 'compact:' + sessionId + ':' + new Date().toISOString(),
-      type: 'open_task',
-      item: {
-        id: windowId,
-        text: '换窗归档：' + archivedCount + ' 条消息已移出上下文，原文可经 history_search 按关键词找回',
-        evidenceIds: ['ev-' + windowId],
-        status: 'candidate'
-      },
-      evidence: [{
-        id: 'ev-' + windowId,
-        kind: 'transcript',
-        reference: 'transcript:' + sessionId + '#archived-window',
-        observedAt: new Date().toISOString(),
-        revoked: false,
-        scope: { agent_scope: null, workspace_scope: null, explicitGlobal: true }
-      }]
-    }], { expectedRevision: snapshot.revision })
-    fs.mkdirSync(this.checkpointDir, { recursive: true })
-    fs.writeFileSync(file, JSON.stringify(next, null, 2))
-  }
-
   /**
-   * 纯确定性摘要：不调用 LLM，返回官方 SummaryResult 契约的模板分支
-   * （无 llmStreamCall 字段；rawOutput 与 summary 相同）。
+   * 三层路由的摘要钩子——官方承诺的唯一子类定制点。
+   *
+   * 无论走哪层，返回的 summary 都严格小于被 shadow 内容：
+   * 由 allocateSections 的硬收缩校验保证。
    */
-  protected async summarize(input: any, agent: any, _signal?: AbortSignal): Promise<any> {
-    const sessionId = String((agent && agent.session && agent.session.id) || '')
-    const messages: any[] = Array.isArray(input && input.messages) ? input.messages : []
+  protected async summarize(
+    input: SummarizationInput,
+    agent: Agent,
+    signal?: AbortSignal,
+  ): Promise<SummaryResult> {
+    const messages = (input?.messages || []) as readonly unknown[]
+    const stats = collectArchiveStats(messages, messageText)
+    const sessionId = String((agent as any)?.session?.id || '')
 
-    if (this.checkpointEnabled && sessionId) {
-      try { this.persistCheckpoint(sessionId, messages.length) } catch { /* 检查点落盘失败不影响换窗本身 */ }
-    }
+    const decision = resolveTier({
+      config: this.strategy,
+      archivedChars: stats.totalChars,
+      sessionId,
+      notesDir: NOTES_DIR,
+      signalAborted: Boolean(signal?.aborted),
+    })
 
-    let firstUser = ''
-    for (const m of messages) {
-      if (m && m.role === 'user') {
-        const t = messageText(m)
-        if (t) { firstUser = truncate(t, MAX_ANCHOR_CHARS); break }
+    const fresh = decision.handoff
+    let providerTag: string = decision.providerTag
+    let cognitionBody = ''
+
+    // —— S3 认知交接：按层取内容 ——
+    if (decision.tier === 1 && fresh) {
+      cognitionBody = renderHandoff(fresh.payload || {})
+    } else if (decision.tier === 2) {
+      try {
+        cognitionBody = await summarizeBounded({
+          ctx: this.ctx as any,
+          config: this.strategy,
+          input,
+          agent,
+          signal,
+        })
+        if (!cognitionBody) throw new Error('empty summary')
+      } catch {
+        // 任何失败（超时/限流/空结果）都静默熔断到 Tier 3
+        cognitionBody = ''
+        providerTag = 'template-fallback'
       }
     }
-    const tailSection = buildTailSection(messages)
+    if (!cognitionBody) {
+      cognitionBody = buildFallbackSection({
+        messages,
+        pieceText: messageText,
+        sessionId,
+        notesDir: NOTES_DIR,
+        safe,
+      })
+      if (decision.tier !== 3) providerTag = 'template-fallback'
+    }
 
-    const notes = readModelCheckpoints(sessionId)
-    const parts: string[] = []
-    parts.push('[换窗归档 · Codex 模式] 此前窗口的 ' + messages.length + ' 条对话消息已移出上下文。未生成 LLM 摘要；全部原文永久保留在会话转录中，可随时精确找回。')
-    parts.push('恢复通道（按需使用，不要凭记忆猜测归档区内容）：\n- history_search "<关键词>"：全文检索归档原文（含被 shadow 的轮次）\n- history_read：按 seq 范围读取原文\n- notes read：读取跨压缩任务检查点')
-    if (notes) parts.push('—— 最近任务检查点（notes，model 写入）——\n' + notes)
-    if (firstUser) parts.push('—— 归档区首条用户消息（截断锚点）——\n' + firstUser)
-    if (tailSection) parts.push(tailSection)
-    parts.push('请先依据上述检查点确认任务状态，然后继续当前工作。')
+    // —— 组装五段 ——
+    const sections: FrameSections = {
+      pointer: buildPointerSection({
+        archivedCount: stats.count,
+        archivedChars: stats.totalChars,
+        windowEpoch: fresh?.windowEpoch ?? 0,
+        tier: decision.tier,
+      }),
+      workspace: this.strategy.enableWorkspaceSnapshot
+        ? buildWorkspaceSection({ cwd: resolveSessionCwd() })
+        : '',
+      cognitive: cognitionBody,
+      unDreamed: buildUnDreamedSection({ sessionId, notesDir: NOTES_DIR, safe }),
+      tail: buildTailAnchor(messages, stats.totalChars),
+    }
 
-    const text = parts.join('\n\n')
-    const block = { type: 'text', text }
+    // —— 优先级预算分配 + 硬收缩校验（头部与分隔符已计入）——
+    const headerMeta = {
+      providerTag,
+      archivedCount: stats.count,
+      archivedChars: stats.totalChars,
+      windowEpoch: fresh?.windowEpoch ?? 0,
+    }
+    const allocated = allocateSections({
+      sections,
+      archivedChars: stats.totalChars,
+      config: this.strategy,
+      headerMeta,
+    })
+
+    // 归档区小到连最小帧都放不下 → 必须失败，绝不输出比原文更长的摘要。
+    // 官方 summarizeCompaction 的收缩校验会拒绝这种帧；提前抛错让它带着
+    // 明确原因进日志，而不是静默产出一个「压缩后更大」的摘要。
+    if (allocated.empty) {
+      this.recordTelemetry(sessionId, 'template-fallback', stats, 3, true)
+      throw new Error(
+        `compaction frame cannot fit within shrink budget: archivedChars=${stats.totalChars}, ` +
+          `effectiveLimit=${allocated.effectiveLimit}, header=${headerMeta.providerTag} ` +
+          `(archive too small for any safe summary frame)`,
+      )
+    }
+
+    const windowEpoch = fresh?.windowEpoch ?? 0
+    const summaryText = assembleFrame(allocated, headerMeta)
+
+    // 二次硬断言：真实帧长度必须严格小于归档内容。这条断言把「实现与探针
+    // 都漏算头部」的整类缺陷变成不可能——只要不满足就抛错，不会静默发出。
+    if (summaryText.length >= stats.totalChars) {
+      this.recordTelemetry(sessionId, 'template-fallback', stats, 3, true)
+      throw new Error(
+        `shrink check violated at emit time: frame ${summaryText.length} >= archive ${stats.totalChars}`,
+      )
+    }
+
+    // —— 交接消费（epoch 单次锁）与检查点 ——
+    if (decision.tier === 1 && fresh) {
+      try {
+        markHandoffConsumed(sessionId, NOTES_DIR, fresh.id, stats.count)
+      } catch {
+        /* 消费失败不影响换窗本身 */
+      }
+    }
+    try {
+      this.persistCheckpoint(sessionId, messages.length, windowEpoch + (fresh ? 1 : 0))
+    } catch {
+      /* 检查点落盘失败不影响换窗本身 */
+    }
+    // 遥测记**实际生效**的 tier（此前记的是路由决策的 tier，
+    // 导致 Tier 2 失败被记为 tier=2，与真实结果不符）
+    const effectiveTier = providerTag === 'hybrid-llm-pointer' ? 2 : providerTag === 'template-agent-handoff' ? 1 : 3
+    this.recordTelemetry(sessionId, providerTag, stats, effectiveTier, false)
+
     return {
-      summary: [block],
-      provider: 'template',
+      summary: [{ type: 'text', text: summaryText }] as ContentBlock[],
+      provider: providerTag,
       model: 'codex-rollover',
-      rawOutput: [block],
+    } as SummaryResult
+  }
+
+  /** 续接检查点：每次换窗落一份 continuity 域检查点 JSON（默认关闭）。 */
+  private persistCheckpoint(sessionId: string, archivedCount: number, windowEpoch: number): void {
+    if (!this.checkpointEnabled || !sessionId) return
+    let checkpoint: CheckpointSnapshot
+    try {
+      // taskId 用「会话 + 窗口代」组合，保证每次换窗是独立任务边界
+      checkpoint = createCheckpoint({ taskId: `${sessionId}#epoch${windowEpoch}`, sessionId })
+    } catch {
+      return
+    }
+    const validation = validateCheckpoint(checkpoint)
+    if (!validation.ok) return
+    try {
+      fs.mkdirSync(this.checkpointDir, { recursive: true })
+      const file = path.join(this.checkpointDir, safe(sessionId) + '.continuity.json')
+      fs.writeFileSync(
+        file,
+        JSON.stringify({ windowEpoch, archivedCount, createdAt: new Date().toISOString(), checkpoint }),
+        'utf8',
+      )
+    } catch {
+      /* noop */
     }
   }
+
+  /** 三层 provider 遥测：单行记录，与转录重扫兼容。 */
+  private recordTelemetry(
+    sessionId: string,
+    provider: string,
+    stats: { count: number; totalChars: number },
+    effectiveTier: number,
+    failed: boolean,
+  ): void {
+    if (!sessionId) return
+    try {
+      const entry = JSON.stringify({
+        ts: Date.now(),
+        source: 'auto',
+        tag: 'compaction-tier',
+        provider,
+        tier: effectiveTier,
+        failed,
+        archivedCount: stats.count,
+        archivedChars: stats.totalChars,
+      })
+      fs.mkdirSync(NOTES_DIR, { recursive: true })
+      fs.appendFileSync(path.join(NOTES_DIR, safe(sessionId) + '.jsonl'), entry + '\n', 'utf8')
+    } catch {
+      /* 遥测失败不阻塞 */
+    }
+  }
+}
+
+/** 会话 cwd（官方 Session 可选携带；缺省用 process.cwd()）。 */
+function resolveSessionCwd(): string {
+  try {
+    return process.cwd()
+  } catch {
+    return ''
+  }
+}
+
+/** S5：自适应尾部锚点——保留归档区最后几条消息，预算由 allocator 再裁。 */
+function buildTailAnchor(messages: readonly unknown[], archivedChars: number): string {
+  const tail: { role: string; text: string }[] = []
+  for (let i = messages.length - 1; i >= 0 && tail.length < 4; i--) {
+    const t = messageText(messages[i])
+    if (t) tail.unshift({ role: String((messages[i] as any)?.role || 'unknown'), text: t })
+  }
+  if (!tail.length) return ''
+  const budget = Math.min(2000, Math.max(800, Math.floor(archivedChars / 4)))
+  const perMessage = Math.max(200, Math.floor(budget / tail.length))
+  const labels = { user: '用户', assistant: '助手', system: '系统', tool: '工具' } as Record<string, string>
+  const parts = tail.map((m) => {
+    const label = labels[m.role] || m.role
+    const text = m.text.trim()
+    return (
+      '[' + label + ']\n' +
+      (text.length > perMessage
+        ? text.slice(0, perMessage) + '\n…[已截断，全文可用 history_search 找回]'
+        : text)
+    )
+  })
+  return parts.join('\n---\n')
 }
 
 export default CodexCompactionEngine
